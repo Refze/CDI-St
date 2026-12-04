@@ -1108,6 +1108,7 @@ def load_h5_diffraction(
     beamstop_threshold: float = 0.0,
     max_frames: int = None,
     verbose: bool = True,
+    info: dict = None,
 ) -> np.ndarray:
     try:
         import h5py
@@ -1227,6 +1228,8 @@ def load_h5_diffraction(
         peak_center = find_bragg_peak_box(volume)
         if verbose:
             print(f"  Bragg peak found at voxel: {peak_center}")
+        if info is not None:
+            info.update(peak=tuple(int(i) for i in peak_center), raw_shape=volume.shape)
         volume = crop_around_peak(volume, peak_center, target_size)
     else:
         # Just crop the central (N, N, N) box
@@ -1260,6 +1263,138 @@ def load_h5_diffraction(
 # Spec/EDF reader (ID01 native format, before BLISS h5)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+DETECTORS = {
+    'mpx4': ('maxipix', 55.0), 'mpx1': ('maxipix', 55.0), 'mpx22': ('maxipix', 55.0),
+    'ei2m': ('eiger2M', 75.0), 'eiger2m': ('eiger2M', 75.0),
+}
+
+
+def _frame_column(labels, prefer=None):
+    labels = list(labels)
+    if prefer and prefer + 'inr' in labels:
+        return prefer + 'inr'
+    if 'mpx4inr' in labels:
+        return 'mpx4inr'
+    for lab in labels:
+        if lab.endswith('inr'):
+            return lab
+    return None
+
+
+def _scan_header_lines(spec_path, scan_number):
+    out, inside = [], False
+    with open(spec_path, 'r', encoding='latin-1') as f:
+        for line in f:
+            if line.startswith('#S '):
+                if inside:
+                    break
+                parts = line.split()
+                inside = len(parts) > 1 and parts[1] == str(int(scan_number))
+            elif inside:
+                if line.startswith('#L '):
+                    break
+                out.append(line.rstrip('\n'))
+    return out
+
+
+def _kv(text):
+    d = {}
+    for item in text.split(','):
+        if '=' in item:
+            k, v = item.split('=', 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def _num(v):
+    import re
+    m = re.match(r'\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)', str(v))
+    return float(m.group(1)) if m else None
+
+
+def spec_scan_metadata(spec_path: str, scan_number: int, edf_dir: str = None) -> dict:
+    import os, re
+    meta, src = {}, {}
+    lines = _scan_header_lines(spec_path, scan_number)
+    head = {}
+    for ln in lines:
+        if ln.startswith('#U'):
+            key, _, val = ln[2:].partition(' ')
+            head.setdefault(key, val.strip())
+    mono = _kv(head.get('MONO', '')).get('mononrj')
+    if mono and _num(mono) and 2.0 < _num(mono) < 50.0:
+        meta['energy_keV'] = _num(mono); src['energy_keV'] = 'monochromator (#UMONO mononrj)'
+    else:
+        try:
+            m = read_spec_scan(spec_path, scan_number).get('header_motors', {})
+            e = float(m.get('nrj', 0) or 0)
+            if 2.0 < e < 50.0:
+                meta['energy_keV'] = e; src['energy_keV'] = "motor 'nrj'"
+        except Exception:
+            pass
+    cal = _kv(head.get('DETCALIB', ''))
+    if _num(cal.get('cen_pix_x')) is not None and _num(cal.get('cen_pix_y')) is not None:
+        meta['cch'] = (_num(cal['cen_pix_y']), _num(cal['cen_pix_x']))
+        src['cch'] = 'detector calibration (#UDETCALIB cen_pix_y, cen_pix_x)'
+    dist = _num(cal.get('det_distance_CC') or cal.get('det_distance_COM') or '')
+    if dist and dist > 0:
+        meta['distance_m'] = dist; src['distance_m'] = 'detector calibration (#UDETCALIB)'
+    if _num(cal.get('pixperdeg')):
+        meta['chpdeg'] = _num(cal['pixperdeg']); src['chpdeg'] = 'detector calibration (#UDETCALIB)'
+    for key, val in head.items():
+        if key.upper().startswith('LIMA_') and val:
+            det = key[5:].lower()
+            meta['detector_key'] = det
+            name, pix = DETECTORS.get(det, (None, None))
+            if name:
+                meta['detector'] = name; meta['pixel_um'] = pix
+                src['detector'] = src['pixel_um'] = f'#ULIMA_{key[5:]}'
+            base = os.path.basename(val.replace('\\', '/'))
+            mt = re.match(r'(.*?)(\d+)(\.edf(?:\.gz)?)$', base)
+            if mt:
+                meta['edf_template'] = f"{mt.group(1)}%0{len(mt.group(2))}d{mt.group(3)}"
+                src['edf_template'] = f'#ULIMA_{key[5:]}'
+            if edf_dir is None and mt:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(spec_path)))
+                rel = os.path.basename(os.path.dirname(val.replace('\\', '/').replace('//', '/')))
+                here = os.path.dirname(os.path.abspath(spec_path))
+                cands = [os.path.join(root, rel), os.path.join(here, rel)] if rel else []
+                cands += [os.path.join(root, 'detector'), os.path.join(here, 'detector'), here]
+                for cand in cands:
+                    if os.path.isdir(cand) and any(n.startswith(mt.group(1)) for n in os.listdir(cand)):
+                        meta['edf_dir'] = cand; src['edf_dir'] = 'found next to the SPEC folder'
+                        break
+            break
+    meta['source'] = src
+    return meta
+
+
+def edf_frame_shape(path):
+    import gzip
+    opener = gzip.open if str(path).endswith('.gz') else open
+    with opener(path, 'rb') as f:
+        head = f.read(8192).decode('latin-1')
+    d = {}
+    for item in head.split(';'):
+        if '=' in item:
+            k, v = item.split('=', 1)
+            d[k.strip().strip('{').strip()] = v.strip()
+    try:
+        return int(d['Dim_2']), int(d['Dim_1'])
+    except (KeyError, ValueError):
+        return None
+
+
+def detector_from_shape(shape):
+    if shape is None:
+        return 'auto'
+    if tuple(shape) == (516, 516):
+        return 'maxipix'
+    if tuple(shape) in ((2164, 1030), (1030, 2164)):
+        return 'eiger2M'
+    return 'auto'
+
+
 def list_spec_scans(spec_path: str) -> list:
     out = []
     try:
@@ -1278,23 +1413,21 @@ def list_spec_scans(spec_path: str) -> list:
                     continue
                 cmd = ""
                 try:
-                    header = scan.header
-                    if header and len(header) > 0:
-                        first = header[0]
-                        if first.startswith("#S"):
-                            parts = first.split(None, 2)
-                            cmd = parts[2] if len(parts) > 2 else ""
+                    sline = scan.scan_header_dict.get('S', '')
+                    parts = str(sline).split(None, 1)
+                    cmd = parts[1].strip() if len(parts) > 1 else ""
                 except Exception:
                     pass
                 frame_min = frame_max = None
                 n_points = 0
                 try:
                     labels = list(scan.labels)
-                    if "mpx4inr" in labels:
+                    fcol = _frame_column(labels)
+                    if fcol:
                         try:
-                            frames = scan.data_column_by_name("mpx4inr")
+                            frames = scan.data_column_by_name(fcol)
                         except Exception:
-                            i = labels.index("mpx4inr")
+                            i = labels.index(fcol)
                             d = scan.data
                             frames = d[:, i] if d.shape[1] == len(labels) else d[i]
                         frames = np.asarray(frames)
@@ -1339,8 +1472,9 @@ def list_spec_scans(spec_path: str) -> list:
                     mpx_col = None
                 elif line.startswith("#L ") and current_scan is not None:
                     labels_for_scan = line[3:].strip().split()
-                    if "mpx4inr" in labels_for_scan:
-                        mpx_col = labels_for_scan.index("mpx4inr")
+                    fcol = _frame_column(labels_for_scan)
+                    if fcol:
+                        mpx_col = labels_for_scan.index(fcol)
                     in_data = True
                 elif in_data and current_scan is not None and not line.startswith("#"):
                     fields = line.strip().split()
@@ -1404,8 +1538,11 @@ def read_spec_scan(spec_path: str, scan_number: int) -> dict:
                 "to read SPEC files."
             )
 
+    fcol = _frame_column([k for k in result if k != 'header_motors'])
+    if fcol:
+        result['frames'] = np.asarray(result[fcol])
     # Determine rocking axis: which motor varies most over the scan?
-    n_pts = len(result.get('mpx4inr', result.get(list(result.keys())[0])))
+    n_pts = len(result.get('frames', result.get(list(result.keys())[0])))
     rocking_type = None
     if 'eta' in result and len(result['eta']) == n_pts:
         eta_arr = np.asarray(result['eta'])
@@ -1445,7 +1582,7 @@ def _filter_existing_edf_frames(edf_template: str, frame_numbers) -> tuple:
 
 
 def read_edf_stack(edf_template: str, frame_numbers: list,
-                    detector_shape: tuple = (516, 516)) -> np.ndarray:
+                    detector_shape: tuple = None) -> np.ndarray:
     try:
         import xrayutilities as xu
     except ImportError:
@@ -1455,15 +1592,21 @@ def read_edf_stack(edf_template: str, frame_numbers: list,
             "Or convert your data to HDF5 with another tool first."
         )
 
+    # the frame size is taken from the files, whatever detector was selected
     n = len(frame_numbers)
-    volume = np.zeros((n,) + detector_shape, dtype=np.float32)
+    volume = None
     n_loaded = 0
     failed_examples = []
     for idx, frame in enumerate(frame_numbers):
         f = edf_template % int(frame)
         try:
-            e = xu.io.EDFFile(f)
-            volume[idx] = _counts(e.data)
+            img = _counts(xu.io.EDFFile(f).data)
+            if volume is None:
+                volume = np.zeros((n,) + img.shape, dtype=np.float32)
+            if img.shape != volume.shape[1:]:
+                raise ValueError(f"frame is {img.shape[0]}x{img.shape[1]}, the first frame "
+                                 f"{volume.shape[1]}x{volume.shape[2]}")
+            volume[idx] = img
             n_loaded += 1
         except Exception as ex:
             if len(failed_examples) < 3:
@@ -1477,28 +1620,24 @@ def read_edf_stack(edf_template: str, frame_numbers: list,
             f"Could not load ANY of the {n} EDF frames "
             f"(frame numbers {min(frame_numbers)}-{max(frame_numbers)}).\n\n"
             f"First few failures:\n{examples}\n\n"
-            f"Likely causes:\n"
-            f"  1. The chosen SPEC scan references frame numbers that don't\n"
-            f"     match the EDF files in your folder. Use 'Browse scans…'\n"
-            f"     to find the scan whose mpx4inr range matches your files.\n"
-            f"  2. The filename template (e.g. '{edf_template}') is wrong\n"
-            f"     for your data (check: %05d zero-pad, .edf vs .edf.gz).\n"
-            f"  3. The EDF directory path is incorrect."
+            f"The files exist but could not be decoded as EDF images."
         )
     if n_loaded < n:
         print(f"  Warning: loaded {n_loaded}/{n} frames; "
-              f"{n - n_loaded} missing (left as zero)")
+              f"{n - n_loaded} could not be read (left as zero)")
+        for p_, e_ in failed_examples:
+            print(f"    {p_}: {e_}")
     return volume
 
 
 def load_spec_edf_scan(
     spec_path: str,
     scan_number: int,
-    edf_dir: str,
-    edf_template_name: str = "data_mpx4_%05d.edf.gz",
+    edf_dir: str = None,
+    edf_template_name: str = None,
     target_size: int = 64,
-    detector_shape: tuple = (516, 516),
-    detector: str = 'maxipix',
+    detector_shape: tuple = None,
+    detector: str = 'auto',
     verbose: bool = True,
     energy_keV: float = None,
     cch: tuple = None,
@@ -1519,10 +1658,19 @@ def load_spec_edf_scan(
     rocking_type = spec_data['rocking_type']
     if verbose:
         print(f"  Rocking axis: {rocking_type}")
+    meta = spec_scan_metadata(spec_path, scan_number, edf_dir)
+    msrc = meta['source']
+    if not edf_dir:
+        edf_dir = meta.get('edf_dir') or os.path.dirname(os.path.abspath(spec_path))
+    if not edf_template_name:
+        edf_template_name = meta.get('edf_template', "data_mpx4_%05d.edf.gz")
+    if 'frames' not in spec_data:
+        raise ValueError(f"Scan {scan_number} has no detector frame counter (e.g. mpx4inr): "
+                         "it was not recorded with an area detector.")
 
     # 2. Load detector frames
     edf_template = os.path.join(edf_dir, edf_template_name)
-    frame_numbers = np.asarray(spec_data['mpx4inr']).astype(int)
+    frame_numbers = np.asarray(spec_data['frames']).astype(int)
     if verbose:
         print(f"  Scan {scan_number} references frames "
               f"{int(frame_numbers.min())}-{int(frame_numbers.max())} "
@@ -1597,7 +1745,7 @@ def load_spec_edf_scan(
     # frames that actually exist. After this point the data and motors
     # stay in lock-step.
     frame_numbers = existing_frames
-    for k in ('eta', 'phi', 'nu', 'delta', 'mpx4inr'):
+    for k in ('eta', 'phi', 'nu', 'delta', 'frames'):
         v = spec_data.get(k)
         if v is None:
             continue
@@ -1607,9 +1755,14 @@ def load_spec_edf_scan(
             spec_data[k] = v_arr[keep_mask]
 
     # 2c. Load only the frames we know are there.
-    volume = read_edf_stack(edf_template, frame_numbers, detector_shape)
+    volume = read_edf_stack(edf_template, frame_numbers)
+    detector_shape = volume.shape[1:]
+    if detector in (None, '', 'auto'):
+        detector = meta.get('detector') or detector_from_shape(detector_shape)
+    if not pixel_um:
+        pixel_um = meta.get('pixel_um') or {'maxipix': 55.0, 'eiger2M': 75.0}.get(detector)
     if verbose:
-        print(f"  Raw stack: shape={volume.shape}  max={volume.max():.2e}")
+        print(f"  Raw stack: shape={volume.shape}  max={volume.max():.2e}  detector={detector}")
 
     # 3. Preprocess (gap-mask, hot pixels, streaks)
     volume = np.maximum(volume, 0)
@@ -1641,22 +1794,33 @@ def load_spec_edf_scan(
         import xrayutilities  # noqa: F401
         from . import geometry as geo
         warn = result['warnings']
-        e_hdr = geo.energy_from_header(spec_data.get('header_motors'), beamline)
+        used = []
         if energy_keV:
             e_keV = float(energy_keV)
-        elif e_hdr:
-            e_keV = e_hdr / 1000.0
-            if verbose: print(f"  Energy from the SPEC header: {e_keV:.4f} keV")
+        elif meta.get('energy_keV'):
+            e_keV = meta['energy_keV']; used.append(f"energy {e_keV:.4f} keV from the {msrc['energy_keV']}")
         else:
             e_keV = geo.ID01_DEFAULTS['energy_keV']
             warn.append(f"energy not given and not in the SPEC header: using {e_keV} keV")
-        if cch is None:
+        if cch is None and meta.get('cch'):
+            cch = meta['cch']; used.append(f"direct beam ({cch[0]:.2f}, {cch[1]:.2f}) from the {msrc['cch']}")
+        elif cch is None:
             cch = geo.ID01_DEFAULTS['cch']
             warn.append(f"direct-beam pixel not given: using {cch} from an old ID01 experiment")
         if not detector_distance_m and not chpdeg:
-            chpdeg = geo.ID01_DEFAULTS['chpdeg']
-            warn.append(f"detector distance not given: using {chpdeg} channels per degree "
-                        "from an old ID01 experiment")
+            if meta.get('distance_m'):
+                detector_distance_m = meta['distance_m']
+                used.append(f"distance {detector_distance_m:.4f} m from the {msrc['distance_m']}")
+            elif meta.get('chpdeg'):
+                chpdeg = meta['chpdeg']; used.append(f"{chpdeg} channels per degree from the {msrc['chpdeg']}")
+            else:
+                chpdeg = geo.ID01_DEFAULTS['chpdeg']
+                warn.append(f"detector distance not given: using {chpdeg} channels per degree "
+                            "from an old ID01 experiment")
+        if verbose:
+            for u in used:
+                print(f"  {u[0].upper() + u[1:]}")
+        result['metadata_used'] = used
         for w in warn:
             print(f"  WARNING: {w}. Voxel size and orientation are only as good as these values.")
         half = target_size // 2
@@ -1678,6 +1842,8 @@ def load_spec_edf_scan(
             'q_bragg_inv_A': q_bragg, 'q_peak_inv_A': q[tuple(ipk)].astype(np.float64),
             'voxel_size_nm': geo.voxel_size_nm(A).astype(np.float32),
             'energy_keV': e_keV, 'geometry': beamline,
+            'direct_beam': np.asarray(cch, float), 'distance_m': float(detector_distance_m or 0.0),
+            'pixel_um': float(pixel_um or g['pixel_um']),
         })
         if verbose:
             vn = result['voxel_size_nm']
@@ -1967,7 +2133,7 @@ def load_p10_chunks_directly(
 
 
 def _preprocess_p10_volume(raw_volume: np.ndarray, target_size: int = 64,
-                            verbose: bool = True) -> np.ndarray:
+                            verbose: bool = True, info: dict = None) -> np.ndarray:
     volume = np.maximum(_counts(raw_volume), 0)
     if verbose:
         print(f"  Raw volume:    shape={volume.shape}  "
@@ -1999,6 +2165,8 @@ def _preprocess_p10_volume(raw_volume: np.ndarray, target_size: int = 64,
         peak_idx = find_bragg_peak_box(volume)
     except Exception:
         peak_idx = tuple(s // 2 for s in volume.shape)
+    if info is not None:
+        info.update(peak=tuple(int(i) for i in peak_idx), raw_shape=volume.shape)
 
     # Crop a target_size cube around the peak
     volume = crop_around_peak(volume, peak_idx, target_size)
@@ -2007,6 +2175,137 @@ def _preprocess_p10_volume(raw_volume: np.ndarray, target_size: int = 64,
         print(f"  Cropped:       shape={volume.shape}  "
               f"peak at {peak_idx}, max={volume.max():.2e}")
     return volume
+
+
+def p10_detector_meta(h5_path: str) -> dict:
+    out = {}
+    try:
+        import h5py
+        path = _find_p10_master(h5_path) or h5_path
+        with h5py.File(path, 'r') as f:
+            g = f.get('/entry/instrument/detector')
+            if g is None:
+                return out
+            def _v(name):
+                try:
+                    return float(np.asarray(g[name][()]).ravel()[0])
+                except Exception:
+                    return None
+            d = _v('detector_distance')
+            if d and 0.1 < d < 20.0:
+                out['distance_m'] = d
+            px = _v('x_pixel_size')
+            if px and 1e-6 < px < 1e-3:
+                out['pixel_um'] = px * 1e6
+            bx, by = _v('beam_center_x'), _v('beam_center_y')
+            if bx and by:
+                out['cch'] = (by, bx)
+    except Exception:
+        pass
+    return out
+
+
+def _fio_motor(fio, names):
+    for n in names:
+        if n in fio.get('data', {}):
+            return np.asarray(fio['data'][n], float)
+        if n in fio.get('params', {}):
+            try:
+                return np.atleast_1d(float(fio['params'][n]))
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def p10_geometry(fio, info, diffraction, frame0=0, roi0=(0, 0), energy_keV=None, cch=None,
+                 distance_m=None, pixel_um=None, detrot=0.0, tilt=0.0, tiltazimuth=0.0,
+                 master_meta=None, verbose=True):
+    # q of every voxel of the crop from the .fio motors, then B, A and the voxel size as for ID01
+    from . import geometry as geo
+    res = {'warnings': []}
+    warn, used = res['warnings'], []
+    meta = master_meta or {}
+    if fio is None or 'peak' not in info:
+        warn.append("no .fio motors: voxel size not computed")
+        return res
+    if energy_keV:
+        e_eV = float(energy_keV) * 1000.0
+    else:
+        e = _fio_motor(fio, ['fmbenergy', 'energy'])
+        e_eV = float(e[0]) if e is not None else None
+        if e_eV and e_eV < 100:
+            e_eV *= 1000.0
+        if e_eV:
+            used.append(f"energy {e_eV / 1000:.4f} keV from the .fio file")
+    if not e_eV:
+        warn.append("energy not given and not in the .fio file: voxel size not computed")
+        return res
+    if not distance_m:
+        distance_m = meta.get('distance_m')
+        if distance_m:
+            used.append(f"distance {distance_m:.4f} m from the detector metadata of the master file")
+    if not distance_m:
+        warn.append("detector distance not given: voxel size not computed")
+        return res
+    if not pixel_um:
+        pixel_um = meta.get('pixel_um') or geo.PRESETS['P10']['pixel_um']
+    peak = info['peak']
+    if cch is None:
+        cch = (roi0[0] + peak[1], roi0[1] + peak[2])
+        warn.append("direct-beam pixel not given: assuming the detector arm points at the Bragg peak")
+    mot = {}
+    for key, names in (('om', ['om', 'omega']), ('phi', ['phi']), ('gam', ['gam', 'gamma']),
+                       ('del', ['del', 'delta'])):
+        v = _fio_motor(fio, names)
+        if v is None:
+            warn.append(f"motor '{key}' not in the .fio file: voxel size not computed")
+            return res
+        mot[key] = v
+    N = diffraction.shape[0]
+    half = N // 2
+    lo = [max(0, int(c) - half) for c in peak]
+    hi = [min(n, int(c) + half) for c, n in zip(peak, info['raw_shape'])]
+    ang = []
+    for key in ('om', 'phi', 'gam', 'del'):
+        v = mot[key]
+        if v.size == 1:
+            ang.append(np.full(hi[0] - lo[0], v[0]))
+        elif v.size >= frame0 + hi[0]:
+            ang.append(v[frame0 + lo[0]:frame0 + hi[0]])
+        else:
+            warn.append(f"the .fio file has {v.size} points for '{key}', fewer than the frames read: "
+                        "voxel size not computed")
+            return res
+    if np.ptp(ang[0]) == 0 and np.ptp(ang[1]) == 0:
+        warn.append("neither om nor phi changes over the frames: voxel size not computed")
+        return res
+    nch = (roi0[0] + info['raw_shape'][1], roi0[1] + info['raw_shape'][2])
+    q = geo.q_arrays('P10', e_eV, ang[:2], ang[2:], cch, nch, distance_m=distance_m, pixel_um=pixel_um,
+                     detrot=detrot, tiltazimuth=tiltazimuth, tilt=tilt,
+                     roi=(roi0[0] + lo[1], roi0[0] + hi[1], roi0[1] + lo[2], roi0[1] + hi[2]))
+    ipk = [int(c) - l for c, l in zip(peak, lo)]
+    B = geo.sampling_matrix(q, ipk)
+    A = geo.real_space_steps(B, diffraction.shape)
+    off = [l - (int(c) - half) for l, c in zip(lo, peak)]
+    w = np.asarray(diffraction, np.float64)[off[0]:off[0] + q.shape[0], off[1]:off[1] + q.shape[1],
+                                             off[2]:off[2] + q.shape[2]]
+    q_bragg = (q * w[..., None]).sum((0, 1, 2)) / max(w.sum(), 1e-30)
+    res.update({
+        'B_inv_A': B.astype(np.float64), 'A_nm': (A / 10.0).astype(np.float64),
+        'q_bragg_inv_A': q_bragg, 'q_peak_inv_A': q[tuple(ipk)].astype(np.float64),
+        'voxel_size_nm': geo.voxel_size_nm(A).astype(np.float32), 'energy_keV': e_eV / 1000.0,
+        'geometry': 'P10', 'direct_beam': np.asarray(cch, float), 'distance_m': float(distance_m),
+        'pixel_um': float(pixel_um),
+    })
+    if verbose:
+        for u in used:
+            print(f"  {u[0].upper() + u[1:]}")
+        for wn in warn:
+            print(f"  WARNING: {wn}.")
+        vn = res['voxel_size_nm']
+        print(f"  |q| at the Bragg peak: {np.linalg.norm(q_bragg):.4f} 1/A")
+        print(f"  Real-space step per index: ({vn[0]:.2f}, {vn[1]:.2f}, {vn[2]:.2f}) nm (sheared basis)")
+    return res
 
 
 def p10_h5_to_npz(
@@ -2020,10 +2319,18 @@ def p10_h5_to_npz(
     frame_range: tuple = None,
     detector_roi: tuple = None,
     memory_budget_gb: float = 8.0,
+    energy_keV: float = None,
+    cch: tuple = None,
+    detector_distance_m: float = None,
+    pixel_um: float = None,
+    detrot: float = 0.0,
+    tilt: float = 0.0,
+    tiltazimuth: float = 0.0,
 ):
     import os
 
     diffraction = None
+    info = {}
     primary_error = None
     external_link_error = None
 
@@ -2070,8 +2377,9 @@ def p10_h5_to_npz(
                     verbose=verbose,
                 )
                 diffraction = _preprocess_p10_volume(
-                    raw_volume, target_size=target_size, verbose=verbose,
+                    raw_volume, target_size=target_size, verbose=verbose, info=info,
                 )
+                info['links'] = True
                 break
             except MemoryError:
                 # Re-raise memory errors: user needs to subset their range
@@ -2099,7 +2407,7 @@ def p10_h5_to_npz(
         try:
             diffraction = load_h5_diffraction(
                 h5_path, dataset_path=dataset_path,
-                target_size=target_size, verbose=verbose,
+                target_size=target_size, verbose=verbose, info=info,
             )
         except Exception as e:
             primary_error = e
@@ -2134,7 +2442,7 @@ def p10_h5_to_npz(
             # Now run the same preprocessing pipeline that load_h5_diffraction
             # would have applied to the bulk-read array
             diffraction = _preprocess_p10_volume(
-                raw_volume, target_size=target_size, verbose=verbose,
+                raw_volume, target_size=target_size, verbose=verbose, info=info,
             )
         except Exception as e2:
             # All strategies failed - aggregate errors for clearest diagnostic
@@ -2190,13 +2498,32 @@ def p10_h5_to_npz(
     if fio_data is not None:
         save_dict["scan_command"] = fio_data.get("scan_command", "")
         # Common P10 motors that BCDI cares about
-        for motor in ["omega", "chi", "phi", "theta", "tth", "eta", "mu",
-                      "del", "delta", "gamma", "nu", "energy"]:
+        for motor in ["om", "omega", "chi", "phi", "theta", "tth", "eta", "mu",
+                      "del", "delta", "gam", "gamma", "nu", "energy", "fmbenergy"]:
             if motor in fio_data["data"]:
                 arr = fio_data["data"][motor]
                 save_dict[f"motor_{motor}"] = np.asarray(arr, dtype=np.float32)
             elif motor in fio_data["params"]:
                 save_dict[f"motor_{motor}_static"] = float(fio_data["params"][motor])
+    geo_res = {'warnings': []}
+    try:
+        import xrayutilities  # noqa: F401
+        frame0 = int(frame_range[0]) if (frame_range and info.get('links')) else 0
+        roi0 = (int(detector_roi[0]), int(detector_roi[2])) if (detector_roi and info.get('links')) else (0, 0)
+        geo_res = p10_geometry(fio_data, info, diffraction, frame0=frame0, roi0=roi0, energy_keV=energy_keV,
+                               cch=cch, distance_m=detector_distance_m, pixel_um=pixel_um, detrot=detrot,
+                               tilt=tilt, tiltazimuth=tiltazimuth, master_meta=p10_detector_meta(h5_path),
+                               verbose=verbose)
+    except ImportError:
+        geo_res['warnings'].append("xrayutilities not installed: voxel size not computed")
+    except Exception as e:
+        geo_res['warnings'].append(f"q-space conversion failed: {e}")
+    if verbose and 'voxel_size_nm' not in geo_res:
+        for wn in geo_res['warnings']:
+            print(f"  WARNING: {wn}.")
+    for k, v in geo_res.items():
+        if k != 'warnings':
+            save_dict[k] = v
     np.savez_compressed(npz_path, **save_dict)
     if verbose:
         print(f"  Saved {npz_path}  "
@@ -2204,9 +2531,10 @@ def p10_h5_to_npz(
 
     return {
         "diffraction": diffraction,
-        "voxel_size_nm": None,
+        "voxel_size_nm": geo_res.get('voxel_size_nm'),
         "source_file": h5_path,
         "fio": fio_data,
+        "warnings": geo_res['warnings'],
     }
 
 
@@ -2216,7 +2544,7 @@ def spec_edf_to_npz(
     edf_dir: str,
     npz_path: str,
     target_size: int = 64,
-    edf_template_name: str = "data_mpx4_%05d.edf.gz",
+    edf_template_name: str = None,
     **geometry_kw,
 ):
     res = load_spec_edf_scan(
@@ -2236,7 +2564,8 @@ def spec_edf_to_npz(
         'delta': res['delta'],
         'rocking_type': res['rocking_type'] or 'unknown',
     }
-    for k in ('voxel_size_nm', 'B_inv_A', 'A_nm', 'q_bragg_inv_A', 'q_peak_inv_A', 'energy_keV', 'geometry'):
+    for k in ('voxel_size_nm', 'B_inv_A', 'A_nm', 'q_bragg_inv_A', 'q_peak_inv_A', 'energy_keV', 'geometry',
+              'direct_beam', 'distance_m', 'pixel_um'):
         if k in res:
             save_dict[k] = res[k]
     np.savez_compressed(npz_path, **save_dict)

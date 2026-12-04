@@ -126,3 +126,43 @@ def test_reconstruct_orthogonalise_and_strain_sign(converted):
     corr = (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum())
     assert corr > 0.8
     assert slope == pytest.approx(1.0, abs=0.25)          # sign and size of the strain
+
+
+def _with_header(tmp):
+    # the same scan with the header lines an ID01 SPEC file carries: monochromator energy,
+    # detector calibration and the first detector file; the 'nrj' motor is stale on purpose
+    s = open(tmp / 's.spec').read()
+    s = s.replace(f" {E_KEV}\n#N 3", " 7.0\n#N 3")
+    s = s.replace("#N 3\n", f"#UMONO mono=dcm,mononrj={E_KEV:.3f}keV,monoth=8.7deg\n"
+                  f"#UDETCALIB cen_pix_x={CCH[1]},cen_pix_y={CCH[0]},pixperdeg=275.6,"
+                  f"det_distance_CC={D_M},det_distance_COM={D_M}\n"
+                  "#ULIMA_mpx4 /data/id01/exp/edf//img_00100.edf\n#N 3\n")
+    open(tmp / 'spec_h.spec', 'w').write(s)
+    return str(tmp / 'spec_h.spec')
+
+
+def test_header_metadata_is_used(converted, tmp_path):
+    A, G, rho, r = _scan(tmp_path)
+    sp = _with_header(tmp_path)
+    from cdi_st.nn_experimental_loader import spec_scan_metadata, spec_edf_to_npz
+    m = spec_scan_metadata(sp, 1)
+    assert m['energy_keV'] == pytest.approx(E_KEV)
+    assert m['cch'] == pytest.approx(CCH) and m['distance_m'] == pytest.approx(D_M)
+    assert m['edf_template'] == 'img_%05d.edf' and m['detector'] == 'maxipix'
+    assert os.path.samefile(m['edf_dir'], tmp_path / 'edf')
+    out = str(tmp_path / 'auto.npz')
+    res = spec_edf_to_npz(sp, 1, None, out, target_size=N)
+    assert not res['warnings']
+    z, ref = np.load(out), np.load(converted[5])
+    assert np.allclose(z['A_nm'], ref['A_nm']) and np.allclose(z['q_bragg_inv_A'], ref['q_bragg_inv_A'])
+
+
+def test_frame_size_comes_from_the_files(tmp_path):
+    _scan(tmp_path)
+    from cdi_st.nn_experimental_loader import load_spec_edf_scan
+    import io, contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        res = load_spec_edf_scan(str(tmp_path / 's.spec'), 1, str(tmp_path / 'edf'), edf_template_name='img_%05d.edf',
+                                 target_size=N, detector_shape=(1062, 1028), detector='auto',
+                                 cch=CCH, detector_distance_m=D_M, pixel_um=PIX)
+    assert res['diffraction'].shape == (N, N, N) and res['diffraction'].max() > 0

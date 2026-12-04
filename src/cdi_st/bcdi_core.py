@@ -570,13 +570,26 @@ def export_measurement(sim,refl,cfg,filepath,noise_opts=None):
 
 # ---- Plotly helpers (unchanged from v5.9) ----
 _SL='<div id="ctrl" style="position:fixed;bottom:16px;right:16px;z-index:9999;background:rgba(13,14,18,.93);border:1px solid rgba(255,255,255,.13);border-radius:10px;padding:12px 16px;min-width:240px;font-family:Consolas,monospace;font-size:11px;color:#c0c4cc;backdrop-filter:blur(8px);box-shadow:0 4px 28px rgba(0,0,0,.55);user-select:none">'
+def _hdr(title):
+    # panel title with a button that folds the controls away and back
+    return (f'<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">'
+            f'<span style="font-size:12px;font-weight:700;color:#4f98a3">{title}</span>'
+            '<button id="ctrlTgl" title="Hide the controls" onclick="cdiTgl()" style="background:transparent;'
+            'border:1px solid rgba(255,255,255,.25);color:#c0c4cc;border-radius:4px;width:22px;height:20px;'
+            'cursor:pointer;font:700 13px Consolas,monospace;line-height:16px;padding:0">&minus;</button></div>'
+            '<script>window.cdiTgl=function(){var b=document.getElementById("ctrlBody"),t=document.getElementById("ctrlTgl"),'
+            'c=document.getElementById("ctrl"),h=b.style.display=="none";b.style.display=h?"block":"none";'
+            't.innerHTML=h?"&minus;":"+";t.title=h?"Hide the controls":"Show the controls";'
+            'c.style.minWidth=h?"240px":"0";c.style.padding=h?"12px 16px":"6px 10px"};</script>'
+            '<div id="ctrlBody" style="margin-top:10px">')
+_DONE="if(window.cdiDone)window.cdiDone();"
 def _sr(label,sid,mn,mx,val,step,jsfn,unit='%'):
     return f'<div style="margin-bottom:6px"><span style="display:inline-block;width:100px">{label}</span><input type="range" id="{sid}" min="{mn}" max="{mx}" value="{val}" step="{step}" style="width:95px;accent-color:#4f98a3" oninput="{jsfn}(this.value)"><span id="{sid}V" style="width:38px;display:inline-block;text-align:right">{val}{unit}</span></div>'
 
 
 def _loading_html(title="Rendering 3D..."):
 
-    return _th.c(f'''<div id="loadOvr" style="position:fixed;top:0;left:0;width:100%;height:100%;background:#0d0e12;z-index:99999;display:flex;align-items:center;justify-content:center;flex-direction:column"><div style="color:#4f98a3;font-size:16px;font-weight:700;margin-bottom:20px">{title}</div><div style="width:220px;height:6px;background:#161b22;border-radius:3px;overflow:hidden"><div id="loadBar" style="width:0%;height:100%;background:#4f98a3;border-radius:3px;transition:width 0.3s"></div></div><div id="loadPct" style="color:#8b949e;font-size:11px;margin-top:8px">0%</div></div><script>(function(){{var b=document.getElementById("loadBar"),t=document.getElementById("loadPct"),o=document.getElementById("loadOvr"),p=0;var iv=setInterval(function(){{p=Math.min(p+2+Math.random()*4,90);b.style.width=p+"%";t.innerText=Math.round(p)+"%"}},200);function done(){{clearInterval(iv);b.style.width="100%";t.innerText="100%";setTimeout(function(){{o.style.opacity="0";o.style.transition="opacity 0.3s";setTimeout(function(){{o.style.display="none"}},350)}},200)}};var gd=document.querySelector(".plotly-graph-div");if(gd&&gd.on)gd.on("plotly_afterplot",done);setTimeout(done,8000)}})();</script>''')
+    return _th.c(f'''<div id="loadOvr" style="position:fixed;top:0;left:0;width:100%;height:100%;background:#0d0e12;z-index:99999;display:flex;align-items:center;justify-content:center;flex-direction:column"><div style="color:#4f98a3;font-size:16px;font-weight:700;margin-bottom:20px">{title}</div><div style="width:220px;height:6px;background:#161b22;border-radius:3px;overflow:hidden"><div id="loadBar" style="width:0%;height:100%;background:#4f98a3;border-radius:3px;transition:width 0.3s"></div></div><div id="loadPct" style="color:#8b949e;font-size:11px;margin-top:8px">0%</div></div><script>(function(){{var b=document.getElementById("loadBar"),t=document.getElementById("loadPct"),o=document.getElementById("loadOvr"),p=0;var iv=setInterval(function(){{p=Math.min(p+2+Math.random()*4,90);b.style.width=p+"%";t.innerText=Math.round(p)+"%"}},200);function done(){{if(o.style.display=="none")return;clearInterval(iv);b.style.width="100%";t.innerText="100%";setTimeout(function(){{o.style.opacity="0";o.style.transition="opacity 0.3s";setTimeout(function(){{o.style.display="none"}},350)}},200)}};window.cdiDone=done;setTimeout(done,20000)}})();</script>''')
 
 def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=False,show_strain=False,show_dislocation=False):
     import plotly.graph_objects as go
@@ -635,8 +648,7 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
     # Camera: for hex/layered systems, tilt to show lateral arrangement
     cam=dict(eye=dict(x=1.6,y=0.4,z=0.8)) if cfg.LATTICE_GAMMA==120 else dict(eye=dict(x=1.25,y=1.25,z=1.25))
     fig.update_layout(title=dict(text=f'{cfg.MATERIAL_NAME} {nx}x{ny}x{nz} {sz[0]:.1f}x{sz[1]:.1f}x{sz[2]:.1f}nm {len(pos):,}atoms{ds}',font=dict(size=12,color=_th.c('#c0c4cc')),x=.5,xanchor='center'),scene=dict(xaxis=dict(**ax,title='x(A)'),yaxis=dict(**ax,title='y(A)'),zaxis=dict(**ax,title='z(A)'),aspectmode='data',camera=cam,bgcolor=_th.c('#0a0d12')),paper_bgcolor=_th.c('#0d0e12'),font=dict(family='Consolas,monospace',size=11,color=_th.c('#c0c4cc')),legend=dict(bgcolor=_th.c('rgba(15,15,20,.8)'),bordercolor=_th.c('rgba(255,255,255,.15)'),borderwidth=1,font=dict(size=10)),margin=dict(l=0,r=0,t=40,b=0),template=_th.plotly_template())
-    html=fig.to_html(include_plotlyjs=True,full_html=True,config={'displaylogo':False})
-    # Loading overlay with fallback timeout (dismisses after 8s max)
+    html=fig.to_html(include_plotlyjs=True,full_html=True,config={'displaylogo':False},post_script=_DONE)
     idxs=str(list(range(nat)));bond_js="";bond_js_fn=""
     if bond_trace_idx>=0:
         bond_js=f'<div style="margin-bottom:6px"><label><input type="checkbox" id="bondTgl" checked onchange="tglBond(this.checked)" style="accent-color:#4f98a3"> Show bonds</label></div>'+_sr("Bond width","bw","0.5","5","1","0.5","updBw","")
@@ -644,16 +656,18 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
     strain_ctrl=""
     if show_strain and disp is not None and disp.max()>1e-6:
         dm=f"{disp.max():.2f}";strain_ctrl=_sr("Strain min","smin","0",dm,"0","0.01","updSmin","A")+_sr("Strain max","smax","0",dm,dm,"0.01","updSmax","A")
-    PANEL=_SL+f'<div style="font-size:12px;font-weight:700;margin-bottom:10px;color:#4f98a3">Lattice View</div>'+_sr("Atom size","asz","1","12",str(atom_size),"1","updSz","")+strain_ctrl+bond_js+f'</div><script>(function(){{var gd=document.querySelector(".plotly-graph-div");window.updSz=function(v){{document.getElementById("aszV").innerText=v;Plotly.restyle(gd,{{"marker.size":parseInt(v)}},{idxs})}};{bond_js_fn}if(document.getElementById("smin")){{window.updSmin=function(v){{document.getElementById("sminV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmin":Number(v)}},[0])}};window.updSmax=function(v){{document.getElementById("smaxV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmax":Number(v)}},[0])}}}}}})();</script>'
+    PANEL=_SL+_hdr('Lattice View')+_sr("Atom size","asz","1","12",str(atom_size),"1","updSz","")+strain_ctrl+bond_js+f'</div></div><script>(function(){{var gd=document.querySelector(".plotly-graph-div");window.updSz=function(v){{document.getElementById("aszV").innerText=v;Plotly.restyle(gd,{{"marker.size":parseInt(v)}},{idxs})}};{bond_js_fn}if(document.getElementById("smin")){{window.updSmin=function(v){{document.getElementById("sminV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmin":Number(v)}},[0])}};window.updSmax=function(v){{document.getElementById("smaxV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmax":Number(v)}},[0])}}}}}})();</script>'
     html=html.replace('<body>','<body>'+_loading_html('Rendering 3D Lattice...'),1)
     return html.replace('</body>',_th.c(PANEL)+'</body>',1)
 
-def bragg_html_with_controls(sim,downsample=2,threshold_frac=1e-4,noise_opts=None,vol=None,frame_label=''):
+def bragg_html_with_controls(sim,downsample=None,threshold_frac=1e-4,noise_opts=None,vol=None,frame_label=''):
     import plotly.graph_objects as go
     if sim.diff_volume is None: return None
     if vol is None:
         vol=sim.diff_volume.copy()
         if noise_opts: vol=add_experimental_noise(vol,**noise_opts)
+    # the browser builds every isosurface from all grid points: about 86^3 keeps it quick
+    if not downsample: downsample=max(2,int(np.ceil(vol.shape[0]/86)))
     d3=vol[::downsample,::downsample,::downsample]
     qx=sim.q_grids['qx'][::downsample];qy=sim.q_grids['qy'][::downsample];qz=sim.q_grids['qz'][::downsample]
     vl=np.log10(d3+1.).astype(np.float32);vm=float(vl.max())
@@ -676,10 +690,9 @@ def bragg_html_with_controls(sim,downsample=2,threshold_frac=1e-4,noise_opts=Non
 <div style="color:#4f98a3;font-weight:700;margin-bottom:4px">Measure fringes</div>
 <div id="mpts">Click 2 points on the 3D plot</div>
 <div id="mdist" style="color:#3fb950;font-weight:700;margin-top:4px"></div></div>"""
-    html=fig.to_html(include_plotlyjs=True,full_html=True,config={'displaylogo':False})
+    html=fig.to_html(include_plotlyjs=True,full_html=True,config={'displaylogo':False},post_script=_DONE)
     html=html.replace('<body>','<body>'+_loading_html('Rendering 3D Bragg Peak...'),1)
-    # Loading overlay with fallback timeout (dismisses after 8s max)
-    PANEL=_SL+f'<div style="font-size:12px;font-weight:700;margin-bottom:10px;color:#4f98a3">Bragg Peak Controls</div>'+_sr("Iso min","imin","0","100","75","1","updImin")+_sr("Iso max","imax","0","100","100","1","updImax")+_sr("Opacity","opac","5","100","100","5","updOp")+_sr("Surfaces","sc","3","50","21","1","updSc","")+f'<div style="margin-top:8px"><label><input type="checkbox" id="measTgl" onchange="tglMeas(this.checked)" style="accent-color:#4f98a3"> Measure distance</label></div></div>'
+    PANEL=_SL+_hdr('Bragg Peak Controls')+_sr("Iso min","imin","0","100","75","1","updImin")+_sr("Iso max","imax","0","100","100","1","updImax")+_sr("Opacity","opac","5","100","100","5","updOp")+_sr("Surfaces","sc","3","50","21","1","updSc","")+f'<div style="margin-top:8px"><label><input type="checkbox" id="measTgl" onchange="tglMeas(this.checked)" style="accent-color:#4f98a3"> Measure distance</label></div></div></div>'
     PANEL+=measure_js
     PANEL+=f"""<script>(function(){{var gd=document.querySelector(".plotly-graph-div"),VM={vm:.6f};
 window.updImin=function(p){{document.getElementById("iminV").innerText=p+"%";Plotly.restyle(gd,{{isomin:VM*p/100}},[0])}};

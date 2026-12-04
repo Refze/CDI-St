@@ -53,6 +53,12 @@ def _phase_gradient(phase, sup, sigma=0.7, erode=True, spacing=None):
     return g * m
 
 
+def _vtk_b64(arr):
+    import base64, struct
+    b = np.ascontiguousarray(arr).tobytes()
+    return base64.b64encode(struct.pack('<I', len(b)) + b).decode('ascii')
+
+
 def _spacing(r):
     vn = r.get('voxel_size_nm')
     if vn is None or np.asarray(vn).size < 1: return None
@@ -2547,6 +2553,69 @@ class T5(QWidget):
         form.addRow("Detector ROI:", roi_w)
         form.addRow("Memory budget:", mem_spin)
 
+        # Geometry for the voxel size: energy from the .fio file, distance and direct beam
+        # from the detector calibration
+        def _dsb(lo, hi, v, dec, suf="", special=None):
+            w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(dec); w.setValue(v)
+            if suf: w.setSuffix(suf)
+            if special: w.setSpecialValueText(special)
+            return w
+        p10_en = _dsb(0, 40, 0, 4, " keV", "from the .fio file (fmbenergy)")
+        form.addRow("Energy:", p10_en)
+        p10_dist = _dsb(0, 20, 0, 4, " m", "from the master file, if set")
+        p10_dist.setToolTip("Sample-detector distance from your detector calibration. Needed for the voxel size.")
+        form.addRow("Detector distance:", p10_dist)
+        cb_w = QWidget(); cb_l = QHBoxLayout(cb_w); cb_l.setContentsMargins(0, 0, 0, 0)
+        p10_cb = QCheckBox("known:"); p10_cb1 = _dsb(-5000, 5000, 0, 2); p10_cb2 = _dsb(-5000, 5000, 0, 2)
+        p10_cb1.setEnabled(False); p10_cb2.setEnabled(False)
+        p10_cb.toggled.connect(p10_cb1.setEnabled); p10_cb.toggled.connect(p10_cb2.setEnabled)
+        for w_ in (p10_cb, p10_cb1, p10_cb2):
+            cb_l.addWidget(w_)
+        cb_w.setToolTip("Pixel (row, column) of the full detector hit by the direct beam with gam = del = 0.\n"
+                        "If not known, the detector arm is assumed to point at the Bragg peak.")
+        form.addRow("Direct beam pixel:", cb_w)
+        p10_pix = _dsb(1, 500, 75, 1, " \u00b5m")
+        form.addRow("Pixel size:", p10_pix)
+        p10_t = QWidget(); p10_tl = QHBoxLayout(p10_t); p10_tl.setContentsMargins(0, 0, 0, 0)
+        p10_rot = _dsb(-360, 360, 0, 4, "\u00b0"); p10_tilt = _dsb(-90, 90, 0, 4, "\u00b0")
+        p10_taz = _dsb(-360, 360, 0, 4, "\u00b0")
+        for w_ in (p10_rot, p10_tilt, p10_taz):
+            p10_tl.addWidget(w_)
+        p10_t.setToolTip("detrot, tilt and tilt azimuth from a full detector calibration. Leave 0 if unknown.")
+        form.addRow("Detector tilts:", p10_t)
+        p10_meta = QLabel("")
+        p10_meta.setWordWrap(True)
+        p10_meta.setStyleSheet("color:#8b949e;font-size:9pt;background:transparent")
+        form.addRow("", p10_meta)
+
+        def _p10_autofill():
+            p = h5_le.text().strip()
+            if not p or not os.path.isfile(p):
+                return
+            from cdi_st.nn_experimental_loader import p10_detector_meta, parse_p10_fio, _fio_motor
+            got = []
+            m = p10_detector_meta(p)
+            if m.get('distance_m') and not p10_dist.value():
+                p10_dist.setValue(m['distance_m']); got.append(f"distance {m['distance_m']:.3f} m (master file)")
+            if m.get('pixel_um'):
+                p10_pix.setValue(m['pixel_um'])
+            fp = fio_le.text().strip()
+            if fp and os.path.isfile(fp):
+                e = _fio_motor(parse_p10_fio(fp), ['fmbenergy', 'energy'])
+                if e is not None:
+                    ev = float(e[0]) / (1000.0 if e[0] > 100 else 1.0)
+                    got.append(f"energy {ev:.3f} keV (.fio)")
+            txt = ("Read: " + ", ".join(got) + ". ") if got else ""
+            if not p10_dist.value():
+                txt += ("<span style='color:#bf8700'>Give the detector distance from your calibration, "
+                        "or the voxel size cannot be computed.</span>")
+            p10_meta.setText(txt)
+
+        p10_timer = QTimer(dlg); p10_timer.setSingleShot(True); p10_timer.setInterval(250)
+        p10_timer.timeout.connect(_p10_autofill)
+        h5_le.textChanged.connect(lambda *_: p10_timer.start())
+        fio_le.textChanged.connect(lambda *_: p10_timer.start())
+
         # Target size
         size_spin = QSpinBox()
         size_spin.setRange(32, 256); size_spin.setValue(64); size_spin.setSingleStep(16)
@@ -2620,16 +2689,25 @@ class T5(QWidget):
                     detector_roi=roi,
                     memory_budget_gb=mem_spin.value(),
                     verbose=True,
+                    energy_keV=p10_en.value() or None,
+                    cch=(p10_cb1.value(), p10_cb2.value()) if p10_cb.isChecked() else None,
+                    detector_distance_m=p10_dist.value() or None,
+                    pixel_um=p10_pix.value(),
+                    detrot=p10_rot.value(), tilt=p10_tilt.value(), tiltazimuth=p10_taz.value(),
                 )
                 shape = result['diffraction'].shape
                 peak = result['diffraction'].max()
                 fio_msg = ""
                 if result.get('fio') and result['fio'].get('scan_command'):
                     fio_msg = f"<br>Scan: {result['fio']['scan_command'][:80]}"
+                vn = result.get('voxel_size_nm')
+                vox_msg = (f"<br>Real-space step: {vn[0]:.2f}, {vn[1]:.2f}, {vn[2]:.2f} nm (sheared basis)"
+                           if vn is not None else "")
+                warn_msg = "".join(f"<br><span style='color:#bf8700'>{w}</span>" for w in result.get('warnings', []))
                 status.setText(
                     f"<span style='color:#3fb950'>\u2713 Saved {out_path}</span>"
                     f"<br><span style='color:#8b949e;font-size:9pt'>"
-                    f"Volume: {shape[0]}\u00b3, peak max={peak:.1e}{fio_msg}</span>"
+                    f"Volume: {shape[0]}\u00b3, peak max={peak:.1e}{fio_msg}{vox_msg}</span>{warn_msg}"
                 )
                 self.input_path.setText(out_path)
                 cancel_btn.setText("Close")
@@ -2677,9 +2755,10 @@ class T5(QWidget):
             "<b>ID01 SPEC + EDF \u2192 .npz converter</b><br>"
             "<span style='color:#8b949e;font-size:9pt'>"
             "Reads motor positions from a SPEC file and detector frames "
-            "from .edf.gz files. Performs gap masking, hot-pixel removal, "
-            "Bragg peak finding, and (if xrayutilities is installed) "
-            "q-space orthogonalization for proper voxel-pitch calibration."
+            "from .edf.gz files. Energy, detector calibration, detector, file "
+            "template and EDF folder are read from the scan header when present. "
+            "Performs gap masking, hot-pixel removal, Bragg peak finding, and "
+            "(if xrayutilities is installed) the q-space sampling for the voxel size."
             "</span>"
         )
         info.setWordWrap(True)
@@ -2835,7 +2914,7 @@ class T5(QWidget):
         # EDF directory
         edf_row = QHBoxLayout()
         edf_le = QLineEdit()
-        edf_le.setPlaceholderText("/path/to/mpx/")
+        edf_le.setPlaceholderText("found from the SPEC header if left empty")
         edf_row.addWidget(edf_le, 1)
         edf_browse = QPushButton("…")
         edf_browse.setMaximumWidth(30)
@@ -2850,16 +2929,18 @@ class T5(QWidget):
         form.addRow("EDF directory:", edf_widget)
 
         # Filename template
-        tpl_le = QLineEdit("data_mpx4_%05d.edf.gz")
+        tpl_le = QLineEdit()
+        tpl_le.setPlaceholderText("from the SPEC header, e.g. data_mpx4_%05d.edf.gz")
         tpl_le.setToolTip(
             "Filename pattern with %d for the frame number.\n"
-            "ID01 maxipix default: data_mpx4_%05d.edf.gz"
+            "ID01 maxipix: data_mpx4_%05d.edf.gz"
         )
         form.addRow("Filename template:", tpl_le)
 
         # Detector
         det_combo = QComboBox()
-        det_combo.addItems(["maxipix (516×516)", "eiger2M (1062×1028)", "auto"])
+        det_combo.addItems(["auto (from the frames)", "maxipix (516×516)", "eiger2M (2164×1030)"])
+        det_combo.setToolTip("Sets the module gaps and the pixel size; the frame size is always read from the files.")
         form.addRow("Detector:", det_combo)
 
         # Geometry: these set the voxel size and the orientation of q
@@ -2868,9 +2949,9 @@ class T5(QWidget):
             if suf: w.setSuffix(suf)
             if special: w.setSpecialValueText(special)
             return w
-        en_spin = _dsb(0, 40, 0, 4, " keV", "from SPEC header (nrj)")
-        en_spin.setToolTip("Beam energy. Left at the minimum, it is read from the SPEC header motor 'nrj'\n"
-                           "(keV, ID01); if absent, 13 keV is used with a warning.")
+        en_spin = _dsb(0, 40, 0, 4, " keV", "from the SPEC header")
+        en_spin.setToolTip("Beam energy, read from the scan header (monochromator energy, else the 'nrj' motor).\n"
+                           "If absent, 13 keV is used with a warning.")
         form.addRow("Energy:", en_spin)
         cch_w = QWidget(); cch_l = QHBoxLayout(cch_w); cch_l.setContentsMargins(0, 0, 0, 0)
         cch1_spin = _dsb(-5000, 5000, 207.11, 2); cch2_spin = _dsb(-5000, 5000, 167.86, 2)
@@ -2886,6 +2967,69 @@ class T5(QWidget):
         cpd_spin = _dsb(1, 100000, 406.3, 2)
         cpd_spin.setToolTip("Channels per degree, used when the distance is not given.\n406.3 is from one old ID01 experiment.")
         form.addRow("Channels per degree:", cpd_spin)
+        tilt_w = QWidget(); tilt_l = QHBoxLayout(tilt_w); tilt_l.setContentsMargins(0, 0, 0, 0)
+        detrot_spin = _dsb(-360, 360, 0, 4, "\u00b0"); tilt_spin = _dsb(-90, 90, 0, 4, "\u00b0")
+        tiltaz_spin = _dsb(-360, 360, 0, 4, "\u00b0")
+        for w_ in (detrot_spin, tilt_spin, tiltaz_spin):
+            tilt_l.addWidget(w_)
+        tilt_w.setToolTip("detrot, tilt and tilt azimuth from a full detector calibration\n"
+                          "(xrayutilities, as in cdiutils det_calib_parameters). Leave 0 if unknown.")
+        form.addRow("Detector tilts:", tilt_w)
+        meta_lbl = QLabel("")
+        meta_lbl.setWordWrap(True)
+        meta_lbl.setStyleSheet("color:#8b949e;font-size:9pt;background:transparent")
+        form.addRow("", meta_lbl)
+        auto = {}
+
+        def _autofill():
+            sp = spec_le.text().strip()
+            if not sp or not os.path.isfile(sp):
+                return
+            try:
+                from cdi_st.nn_experimental_loader import spec_scan_metadata
+                m = spec_scan_metadata(sp, scan_spin.value())
+            except Exception as e:
+                meta_lbl.setText(f"<span style='color:#bf8700'>Could not read the scan header: {e}</span>")
+                return
+            got, miss = [], []
+            if m.get('energy_keV'):
+                en_spin.setValue(m['energy_keV']); auto['energy'] = en_spin.value()
+                got.append(f"energy {m['energy_keV']:.3f} keV")
+            else:
+                miss.append("energy")
+            if m.get('cch'):
+                cch1_spin.setValue(m['cch'][0]); cch2_spin.setValue(m['cch'][1])
+                auto['cch'] = (cch1_spin.value(), cch2_spin.value())
+                got.append(f"direct beam ({m['cch'][0]:.1f}, {m['cch'][1]:.1f})")
+            else:
+                miss.append("direct beam")
+            if m.get('distance_m'):
+                dist_spin.setValue(m['distance_m']); auto['dist'] = dist_spin.value()
+                got.append(f"distance {m['distance_m']:.3f} m")
+            elif m.get('chpdeg'):
+                cpd_spin.setValue(m['chpdeg']); got.append(f"{m['chpdeg']:.1f} channels per degree")
+            else:
+                miss.append("detector distance")
+            if m.get('chpdeg'):
+                cpd_spin.setValue(m['chpdeg']); auto['chpdeg'] = cpd_spin.value()
+            if m.get('pixel_um'):
+                pix_spin.setValue(m['pixel_um'])
+            if m.get('detector'):
+                got.append(m['detector'])
+            if m.get('edf_template') and (not tpl_le.text().strip() or tpl_le.text() == auto.get('tpl')):
+                tpl_le.setText(m['edf_template']); auto['tpl'] = m['edf_template']
+            if m.get('edf_dir') and (not edf_le.text().strip() or edf_le.text() == auto.get('dir')):
+                edf_le.setText(m['edf_dir']); auto['dir'] = m['edf_dir']
+            txt = ("From the scan header: " + ", ".join(got) + ".") if got else ""
+            if miss:
+                txt += (" " if txt else "") + ("<span style='color:#bf8700'>Not in the header: "
+                                               + ", ".join(miss) + ". Enter them from your calibration.</span>")
+            meta_lbl.setText(txt)
+
+        meta_timer = QTimer(dlg); meta_timer.setSingleShot(True); meta_timer.setInterval(250)
+        meta_timer.timeout.connect(_autofill)
+        spec_le.textChanged.connect(lambda *_: meta_timer.start())
+        scan_spin.valueChanged.connect(lambda *_: meta_timer.start())
 
         # Target size
         size_spin = QSpinBox()
@@ -2950,18 +3094,17 @@ class T5(QWidget):
             spec_path = spec_le.text().strip()
             edf_dir = edf_le.text().strip()
             out_path = out_le.text().strip()
-            if not all([spec_path, edf_dir, out_path]):
-                status.setText("<span style='color:#da3633'>All paths are required.</span>")
+            if not all([spec_path, out_path]):
+                status.setText("<span style='color:#da3633'>The SPEC file and the output file are required.</span>")
                 return
             if not os.path.exists(spec_path):
                 status.setText(f"<span style='color:#da3633'>SPEC file not found: {spec_path}</span>")
                 return
-            if not os.path.isdir(edf_dir):
+            if edf_dir and not os.path.isdir(edf_dir):
                 status.setText(f"<span style='color:#da3633'>EDF directory not found: {edf_dir}</span>")
                 return
 
             det_str = det_combo.currentText().split()[0]
-            det_shape = (516, 516) if det_str == 'maxipix' else (1062, 1028)
 
             # Determine batch mode from the scan_state set by "Browse scans"
             selected = scan_state.get("selected", [])
@@ -3011,19 +3154,22 @@ class T5(QWidget):
                     result = spec_edf_to_npz(
                         spec_path=spec_path,
                         scan_number=sn,
-                        edf_dir=edf_dir,
+                        edf_dir=edf_dir or None,
                         npz_path=tgt,
                         target_size=size_spin.value(),
-                        edf_template_name=tpl_le.text().strip(),
-                        detector_shape=det_shape,
+                        edf_template_name=tpl_le.text().strip() or None,
                         detector=det_str,
-                        energy_keV=en_spin.value() or None,
-                        # defaults left untouched go in as None, so the loader warns about them
-                        cch=None if (cch1_spin.value(), cch2_spin.value()) == (207.11, 167.86)
+                        # header values are re-read for every scan of a batch; untouched
+                        # fields go in as None so the loader takes them from the header
+                        energy_keV=None if (not en_spin.value() or en_spin.value() == auto.get('energy'))
+                        else en_spin.value(),
+                        cch=None if (cch1_spin.value(), cch2_spin.value()) in ((207.11, 167.86), auto.get('cch'))
                         else (cch1_spin.value(), cch2_spin.value()),
-                        detector_distance_m=dist_spin.value() or None,
+                        detector_distance_m=None if dist_spin.value() == auto.get('dist') else (dist_spin.value() or None),
                         pixel_um=pix_spin.value(),
-                        chpdeg=None if abs(cpd_spin.value() - 406.3) < 1e-9 else cpd_spin.value(),
+                        chpdeg=None if (abs(cpd_spin.value() - 406.3) < 1e-9 or cpd_spin.value() == auto.get('chpdeg'))
+                        else cpd_spin.value(),
+                        detrot=detrot_spin.value(), tilt=tilt_spin.value(), tiltazimuth=tiltaz_spin.value(),
                     )
                     n_ok += 1
                     last_result_path = tgt
@@ -3805,6 +3951,9 @@ class T6(QWidget):
         self._live_fast.timeout.connect(lambda: self._live(True))
         self._live_full = QTimer(self); self._live_full.setSingleShot(True); self._live_full.setInterval(650)
         self._live_full.timeout.connect(lambda: self._live(False))
+        # while a slider is dragged the view follows it, one frame at a time
+        self._live_drag = QTimer(self); self._live_drag.setSingleShot(True); self._live_drag.setInterval(30)
+        self._live_drag.timeout.connect(lambda: self._live('drag'))
         for _n, _sig in [('mode_combo', 'currentIndexChanged'), ('render_combo', 'currentIndexChanged'),
                          ('quality_combo', 'currentIndexChanged'), ('cmap_combo', 'currentIndexChanged'),
                          ('thresh_slider', 'valueChanged'), ('size_slider', 'valueChanged'),
@@ -4002,12 +4151,18 @@ class T6(QWidget):
 
     def _queue_auto(self, *a):
         if not (self.live_btn.isChecked() and self._result is not None and self._rendered): return
+        src = self.sender()
+        if isinstance(src, QSlider) and src.isSliderDown():
+            if not self._live_drag.isActive(): self._live_drag.start()
+            if self.quality_combo.currentIndex() > 1: self._live_full.start()
+            return
         if self.quality_combo.currentIndex() > 1: self._live_fast.start()
         self._live_full.start()
 
     def _live(self, draft):
         if self.live_btn.isChecked() and self._result is not None:
-            self._render_now(live=True, qi=0 if draft else None)
+            qi = {True: 0, False: None, 'drag': min(self.quality_combo.currentIndex(), 1)}[draft]
+            self._render_now(live=True, qi=qi)
 
     def _render_now(self, live=False, qi=None):
         if self._result is None:
@@ -4308,30 +4463,26 @@ class T6(QWidget):
             return
 
         try:
-            self._write_vti(path)
+            dims = self._write_vti(path)
+            surf = os.path.splitext(path)[0] + '_surface.vtp'
+            try:
+                nt = self._write_surface_vtp(surf)
+                surf_txt = (f"<b>Particle surface:</b> <tt>{surf}</tt><br>{nt:,} triangles at the "
+                            f"{self.thresh_slider.value()}% threshold, with phase and strain (or |\u2207\u03c6|) "
+                            f"on the surface. Open it in ParaView to see the particle directly.<br><br>")
+            except Exception as e:
+                surf_txt = f"<i>No surface file: {e}</i><br><br>"
             QMessageBox.information(
                 self, "Export complete",
-                f"<b>Saved:</b><br><tt>{path}</tt><br><br>"
-                f"<b>To view the FULL 3D object in ParaView:</b><br>"
-                f"1. Open the .vti file in ParaView<br>"
-                f"2. In the <b>Pipeline Browser</b> click the file → "
-                f"<b>Apply</b> (green button)<br>"
-                f"3. Change <b>Representation</b> from 'Outline' to "
-                f"<b>'Volume'</b> (top-left dropdown)<br>"
-                f"4. Change <b>Coloring</b> from 'support' to "
-                f"<b>'amplitude'</b> (the second dropdown)<br>"
-                f"5. Adjust opacity via <b>Edit Color Map</b> if needed<br><br>"
-                f"<i>Note: if you see only a flat slice, you're in 'Slice' "
-                f"mode. Switch to 'Volume' representation to see the full 3D "
-                f"reconstruction.</i><br><br>"
-                f"<b>Available scalar fields in the file:</b><br>"
-                f"  • <tt>amplitude</tt>: |ρ(r)|, GUI threshold applied<br>"
-                f"  • <tt>amplitude_full</tt>: |ρ(r)|, no threshold<br>"
-                f"  • <tt>phase</tt>: φ(r), NaN outside support<br>"
-                f"  • <tt>grad_phase_rad_per_nm</tt>: |∇φ(r)|, NaN outside support<br>"
-                f"  • <tt>strain_along_G</tt>: signed ε along G (dimensionless), when G and the voxel size are known<br>"
-                f"  • <tt>support</tt>: binary mask (0 or 1)<br><br>"
-                f"Free download: https://www.paraview.org",
+                f"<b>Volume:</b> <tt>{path}</tt><br>{dims[0]}\u00d7{dims[1]}\u00d7{dims[2]} voxels, the full 3D "
+                f"reconstruction.<br><br>{surf_txt}"
+                f"<b>Viewing the volume in ParaView:</b> after <b>Apply</b>, set <b>Representation</b> to "
+                f"<b>Volume</b>, or add a <b>Contour</b> filter on <tt>amplitude_full</tt>. 'Outline', "
+                f"'Slice' and 'Surface' show only the box, one plane or the faces of the box, which looks "
+                f"like a 2D image.<br><br>"
+                f"<b>Fields:</b> <tt>amplitude</tt> (GUI threshold applied), <tt>amplitude_full</tt>, "
+                f"<tt>phase</tt>, <tt>grad_phase</tt>, <tt>strain_along_G</tt> (when G and the voxel size "
+                f"are known), <tt>support</tt>.",
             )
         except Exception as e:
             import traceback
@@ -4392,10 +4543,7 @@ class T6(QWidget):
         else:
             spacing = (1.0, 1.0, 1.0)
 
-        N = amp_raw.shape[0]
-        origin = (-(N / 2) * spacing[0],
-                  -(N / 2) * spacing[1],
-                  -(N / 2) * spacing[2])
+        origin = tuple(-(n // 2) * d for n, d in zip(amp_raw.shape, spacing))
 
         arrays_to_write = [
             ('amplitude',      amp_thresholded),
@@ -4414,6 +4562,67 @@ class T6(QWidget):
             self._write_vti_vtk(path, arrays_to_write, spacing, origin, vtk, numpy_support)
         except ImportError:
             self._write_vti_manual(path, arrays_to_write, spacing, origin)
+        self._vti_geom = (spacing, origin)
+        return amp_raw.shape
+
+    def _write_surface_vtp(self, path):
+        from skimage import measure
+        from scipy.ndimage import map_coordinates, distance_transform_edt
+        r = self._result
+        amp = np.asarray(r['amplitude'], np.float32)
+        sup = np.asarray(r['support']) > 0.5
+        phase = np.asarray(r['phase'], np.float32)
+        if sup.any():
+            phase = np.angle(np.exp(1j * (phase - np.angle(np.mean(np.exp(1j * phase[sup])))))).astype(np.float32)
+        iso = self.thresh_slider.value() / 100.0 * max(float(amp.max()), 1e-12)
+        if float(amp.max()) <= iso:
+            raise ValueError("no voxel above the threshold")
+        spacing, origin = self._vti_geom
+        verts, faces, normals, _ = measure.marching_cubes(amp, level=iso, spacing=tuple(spacing),
+                                                         gradient_direction='descent')
+        sp_ = _spacing(r)
+        fields = [('phase', phase)]
+        if sp_ is not None and r.get('G_vector') is not None:
+            import cdi_st.strain as _st
+            e, ok = _st.strain_along_G(amp * np.exp(1j * phase), sup, sp_ * 10.0, r['G_vector'])
+            e = np.where(ok, e, np.nan).astype(np.float32)
+            fields.append(('strain_along_G', e))
+        else:
+            g = _phase_gradient(phase, sup, erode=True, spacing=sp_).astype(np.float32)
+            fields.append((f"grad_phase_rad_per_{'nm' if sp_ is not None else 'voxel'}", g))
+        fields.append(('amplitude', amp))
+        # values are read just inside the surface, nearest valid voxel where undefined
+        idx = verts / np.asarray(spacing) - 0.75 * normals / np.maximum(
+            np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+        pd = []
+        for name, f in fields:
+            bad = ~np.isfinite(f) | ~sup
+            if bad.all():
+                continue
+            if bad.any():
+                near = distance_transform_edt(bad, return_distances=False, return_indices=True)
+                f = f[tuple(near)]
+            pd.append((name, map_coordinates(f, idx.T, order=1, mode='nearest').astype(np.float32)))
+        pts = (verts + np.asarray(origin)).astype(np.float32)
+        faces = np.asarray(faces, np.int32)
+        conn = faces.ravel()
+        offs = np.arange(3, 3 * len(faces) + 1, 3, dtype=np.int32)
+        arr = ''.join(f'        <DataArray type="Float32" Name="{n}" format="binary">\n          {_vtk_b64(v)}\n'
+                      f'        </DataArray>\n' for n, v in pd)
+        xml = (f'<?xml version="1.0"?>\n<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian" '
+               f'header_type="UInt32">\n  <PolyData>\n    <Piece NumberOfPoints="{len(pts)}" NumberOfVerts="0" '
+               f'NumberOfLines="0" NumberOfStrips="0" NumberOfPolys="{len(faces)}">\n'
+               f'      <PointData Scalars="{pd[0][0]}">\n{arr}      </PointData>\n'
+               f'      <Points>\n        <DataArray type="Float32" NumberOfComponents="3" format="binary">\n'
+               f'          {_vtk_b64(pts)}\n        </DataArray>\n      </Points>\n'
+               f'      <Polys>\n        <DataArray type="Int32" Name="connectivity" format="binary">\n'
+               f'          {_vtk_b64(conn)}\n        </DataArray>\n'
+               f'        <DataArray type="Int32" Name="offsets" format="binary">\n'
+               f'          {_vtk_b64(offs)}\n        </DataArray>\n      </Polys>\n'
+               f'    </Piece>\n  </PolyData>\n</VTKFile>\n')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(xml)
+        return len(faces)
 
     def _write_vti_vtk(self, path, arrays_to_write, spacing, origin, vtk, numpy_support):
         """Write VTI using the official VTK library (best quality)."""

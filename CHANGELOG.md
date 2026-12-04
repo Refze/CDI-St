@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.1] - 2026-12-04
+
+### Fixed
+
+- ID01 SPEC/EDF conversion failed when the detector was set to auto or Eiger: the frame size is now read from the EDF files.
+- The 3D Bragg peak view draws about four times faster at the default grid, and its loading screen closes as soon as the peak is drawn.
+- Dead time and exposure time update the 2D slices; the count rate and the loss at the peak are shown.
+- With live preview on, the 3D viewer follows the clip plane, and the other sliders, while they are dragged.
+
+### Added
+
+- ID01: energy, direct-beam pixel, distance, detector, file template and EDF folder are read from the scan header.
+- P10 conversion computes the voxel size.
+- VTI export also saves the particle surface (`_surface.vtp`), which ParaView opens as the 3D particle.
+- Fold button on the control panels of the 3D Bragg peak and lattice views.
+- Detector rotation and tilt inputs for a full detector calibration.
+
 ## [0.4.0] - 2026-12-04
 
 ### Changed

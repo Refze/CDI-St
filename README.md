@@ -288,10 +288,19 @@ shape and strain are in real space. Resampling to the model grid keeps the voxel
 size: the same q range on more or fewer points changes the field of view, and the
 oversampling with it.
 
+Since v0.4.1 the scan header supplies what it records: the monochromator energy
+(`#UMONO`), the direct-beam pixel and distance (`#UDETCALIB`), the detector, the file
+template and the EDF folder (`#ULIMA`). The frame size is read from the EDF files.
+Values you type replace those from the header. P10 conversions compute the same
+sampling from the .fio motors and energy, with the distance and direct-beam pixel of
+your detector calibration.
+
 **Exports.** VTI (ParaView) holds |ρ|, φ, |∇φ| in rad/nm and, when G is known, the
 signed strain. CXI holds the complex object, its support, the voxel size and the
 basis, in the layout PyNX and cdiutils read. Exported figures follow the interface
 theme, dark or light, chosen on the start screen.
+A `_surface.vtp` file saved next to the VTI holds the particle surface at the viewer
+threshold, with phase and strain on it, and opens in ParaView as the 3D particle.
 
 ### Pretrained weights
 

@@ -453,12 +453,19 @@ class T3(QWidget):
         self.na=QCheckBox("Air");self.nd=QCheckBox("Dead px");self.nh=QCheckBox("Hot px")
         self.ndt=QCheckBox("Dead time");self.ndt.setToolTip("Paralysable counter: true rate r = counts/t is recorded as r*exp(-r*tau).\n"
             "Needs a photon budget (Beam tab) to set the count rate. Off by default.")
-        self.tau=_dbl(1,10000,100,0," ns");self.tau.setMinimumWidth(80);self.tau.setToolTip("Dead time tau per pixel")
-        self.texp=_dbl(1e-4,1000,1,4," s");self.texp.setMinimumWidth(80);self.texp.setToolTip("Exposure time per frame")
+        self.tau=_dbl(1,10000,100,0," ns");self.tau.setMinimumWidth(80);self.tau.setToolTip("Dead time tau per pixel (used when 'Dead time' is ticked)")
+        self.texp=_dbl(1e-4,1000,1,4," s");self.texp.setMinimumWidth(80)
+        self.texp.setToolTip("Exposure time per frame. With the photon budget it sets the count rate, so a shorter\n"
+            "exposure means a higher rate and more dead-time loss (used when 'Dead time' is ticked).")
+        self.tau.setEnabled(False);self.texp.setEnabled(False)
+        self.ndt.toggled.connect(self.tau.setEnabled);self.ndt.toggled.connect(self.texp.setEnabled)
         for c in(self.np_,self.nr,self.na,self.nd,self.nh,self.ndt,self.tau,self.texp): h.addWidget(c)
         h.addSpacing(12);h.addWidget(QLabel("Frame:"));h.itemAt(h.count()-1).widget().setStyleSheet("color:#8b949e;font-size:9pt")
         self.frame=QComboBox();self.frame.addItems(["sample (lab, orthogonal q)","detector (raw, skewed)"])
         self.frame.setMaximumWidth(190);self.frame.currentTextChanged.connect(lambda _:self._rr());h.addWidget(self.frame)
+        self._rt=QTimer(self);self._rt.setSingleShot(True);self._rt.setInterval(600);self._rt.timeout.connect(self._rr)
+        for c in(self.np_,self.nr,self.na,self.nd,self.nh,self.ndt): c.toggled.connect(lambda *_:self._rt.start())
+        for c in(self.tau,self.texp): c.valueChanged.connect(lambda *_:self.ndt.isChecked() and self._rt.start())
         self.rb=QPushButton("Re-render");self.rb.setEnabled(False);self.rb.setStyleSheet("background:#4f98a3;padding:4px 10px;min-height:20px;font-size:9pt");self.rb.clicked.connect(self._rr);h.addWidget(self.rb)
         h.addStretch();root.addLayout(h)
         self.il=QLabel("Run simulation.");self.il.setStyleSheet("color:#8b949e;font-size:9pt");root.addWidget(self.il)
@@ -516,10 +523,17 @@ class T3(QWidget):
             f"photons={getattr(cfg,'N_PHOTONS',0):.3g} | {fl}")
         vol=sim.diff_volume.copy()
         if no: vol=add_experimental_noise(vol,**no)
+        if no and no.get('dead_time_s'):
+            n=float(no.get('n_photons') or 0);v0=sim.diff_volume
+            if n>0:
+                pk=n*float(v0.max())/max(float(v0.sum()),1e-30) if no.get('photon_mode','total')=='total' else n
+                rate=pk/no['exposure_s'];loss=1-np.exp(-rate*no['dead_time_s'])
+                self.il.setText(self.il.text()+f" | dead time: {rate:.3g} counts/s at the peak, {100*loss:.1f}% lost there")
+            else: self.il.setText(self.il.text()+" | dead time needs a photon budget (Beam tab)")
         vol,_=to_frame(sim,'det' if self.frame.currentIndex()==1 else 'lab',vol)
         if _HAS_WEB:
             try:
-                html=bragg_html_with_controls(sim,2,1e-4,None,vol=vol,frame_label=fl)
+                html=bragg_html_with_controls(sim,None,1e-4,None,vol=vol,frame_label=fl)
                 if html: f=tempfile.NamedTemporaryFile('w',suffix='.html',delete=False,encoding='utf-8');f.write(html);f.close();self.bv.load(QUrl.fromLocalFile(f.name))
             except Exception as e: print(f"3D: {e}")
         qx=sim.q_grids['qx'];qy=sim.q_grids['qy'];qz=sim.q_grids['qz'];N=vol.shape[0];cn=N//2;lmx=np.log10(vol.max()+1.);lmn=max(0,lmx-6)
