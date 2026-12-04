@@ -1500,6 +1500,15 @@ def load_spec_edf_scan(
     detector_shape: tuple = (516, 516),
     detector: str = 'maxipix',
     verbose: bool = True,
+    energy_keV: float = None,
+    cch: tuple = None,
+    chpdeg: float = None,
+    detector_distance_m: float = None,
+    pixel_um: float = None,
+    detrot: float = 0.0,
+    tiltazimuth: float = 0.0,
+    tilt: float = 0.0,
+    beamline: str = 'ID01',
 ) -> dict:
     import os
 
@@ -1625,51 +1634,55 @@ def load_spec_edf_scan(
         'header_motors': spec_data['header_motors'],
     }
 
-    # 5. Q-space orthogonalization with xrayutilities (optional)
+    # 5. Sampling geometry with xrayutilities: q of every voxel of the crop, then the
+    # sampling matrix B at the Bragg peak and the real-space steps A = 2pi (B diag N)^-T
+    result['warnings'] = []
     try:
-        import xrayutilities as xu
-        if verbose:
-            print("  Computing q-space coordinates with xrayutilities...")
-
-        # Standard ID01 geometry from the user's lit_ID01_AOUT2021.py:
-        #   sample circles: y- (eta), z- (phi)
-        #   detector circles: z- (nu), y- (delta)
-        #   primary beam: [1, 0, 0]
-        # Detector calibration (defaults: user can override if needed):
-        beam_energy_eV = 13000.0
-        cch1, cch2 = 207.11, 167.86  # detector center pixels
-        chpdeg = [406.3, 406.3]      # channels per degree
-
-        qconv = xu.experiment.QConversion(
-            ['y-', 'z-'], ['z-', 'y-'], [1, 0, 0]
-        )
-        hxrd = xu.experiment.HXRD([1, 0, 0], [0, 0, 1],
-                                    en=beam_energy_eV, qconv=qconv)
-        hxrd.Ang2Q.init_area('z-', 'y+',
-                              cch1=cch1, cch2=cch2,
-                              Nch1=detector_shape[0], Nch2=detector_shape[1],
-                              chpdeg1=chpdeg[0], chpdeg2=chpdeg[1])
-
-        qx, qy, qz = hxrd.Ang2Q.area(result['eta'], result['phi'],
-                                       result['nu'], result['delta'])
-        # qx, qy, qz are 3D arrays of q-coordinates per pixel.
-        # For voxel size estimation, take the mean step in each direction.
-        # (Proper interpolation onto orthogonal grid would use Gridder3D.)
-        dqx = float(np.mean(np.diff(qx, axis=0)))
-        dqy = float(np.mean(np.diff(qy, axis=1)))
-        dqz = float(np.mean(np.diff(qz, axis=2))) if qz.shape[2] > 1 else 1.0
-        result['q_step_inv_A'] = (abs(dqx), abs(dqy), abs(dqz))
-        # Real-space voxel size: dr = 2π / (N · dq), in nm
-        # (10× factor converts Å to nm)
-        N = target_size
-        result['voxel_size_nm'] = np.array([
-            2 * np.pi / (N * abs(dqx) * 10) if abs(dqx) > 1e-12 else 1.0,
-            2 * np.pi / (N * abs(dqy) * 10) if abs(dqy) > 1e-12 else 1.0,
-            2 * np.pi / (N * abs(dqz) * 10) if abs(dqz) > 1e-12 else 1.0,
-        ], dtype=np.float32)
+        import xrayutilities  # noqa: F401
+        from . import geometry as geo
+        warn = result['warnings']
+        e_hdr = geo.energy_from_header(spec_data.get('header_motors'), beamline)
+        if energy_keV:
+            e_keV = float(energy_keV)
+        elif e_hdr:
+            e_keV = e_hdr / 1000.0
+            if verbose: print(f"  Energy from the SPEC header: {e_keV:.4f} keV")
+        else:
+            e_keV = geo.ID01_DEFAULTS['energy_keV']
+            warn.append(f"energy not given and not in the SPEC header: using {e_keV} keV")
+        if cch is None:
+            cch = geo.ID01_DEFAULTS['cch']
+            warn.append(f"direct-beam pixel not given: using {cch} from an old ID01 experiment")
+        if not detector_distance_m and not chpdeg:
+            chpdeg = geo.ID01_DEFAULTS['chpdeg']
+            warn.append(f"detector distance not given: using {chpdeg} channels per degree "
+                        "from an old ID01 experiment")
+        for w in warn:
+            print(f"  WARNING: {w}. Voxel size and orientation are only as good as these values.")
+        half = target_size // 2
+        lo = [max(0, int(c) - half) for c in peak_center]
+        hi = [min(n, int(c) + half) for c, n in zip(peak_center, volume.shape)]
+        g = geo.preset(beamline)
+        ang = [np.asarray(spec_data[m])[lo[0]:hi[0]] for m in g['sample_motors'] + g['detector_motors']]
+        q = geo.q_arrays(beamline, e_keV * 1000.0, ang[:2], ang[2:], cch, detector_shape,
+                         distance_m=detector_distance_m, pixel_um=pixel_um, chpdeg=chpdeg,
+                         detrot=detrot, tiltazimuth=tiltazimuth, tilt=tilt,
+                         roi=(lo[1], hi[1], lo[2], hi[2]))
+        ipk = [int(c) - l for c, l in zip(peak_center, lo)]
+        B = geo.sampling_matrix(q, ipk)
+        A = geo.real_space_steps(B, cropped.shape)
+        w_ = volume[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]].astype(np.float64)
+        q_bragg = (q * w_[..., None]).sum((0, 1, 2)) / max(w_.sum(), 1e-30)
+        result.update({
+            'B_inv_A': B.astype(np.float64), 'A_nm': (A / 10.0).astype(np.float64),
+            'q_bragg_inv_A': q_bragg, 'q_peak_inv_A': q[tuple(ipk)].astype(np.float64),
+            'voxel_size_nm': geo.voxel_size_nm(A).astype(np.float32),
+            'energy_keV': e_keV, 'geometry': beamline,
+        })
         if verbose:
             vn = result['voxel_size_nm']
-            print(f"  Voxel pitch: ({vn[0]:.3f}, {vn[1]:.3f}, {vn[2]:.3f}) nm")
+            print(f"  |q| at the Bragg peak: {np.linalg.norm(q_bragg):.4f} 1/A")
+            print(f"  Real-space step per index: ({vn[0]:.2f}, {vn[1]:.2f}, {vn[2]:.2f}) nm (sheared basis)")
     except ImportError:
         if verbose:
             print("  xrayutilities not installed, q-space conversion skipped.")
@@ -2204,6 +2217,7 @@ def spec_edf_to_npz(
     npz_path: str,
     target_size: int = 64,
     edf_template_name: str = "data_mpx4_%05d.edf.gz",
+    **geometry_kw,
 ):
     res = load_spec_edf_scan(
         spec_path=spec_path,
@@ -2211,6 +2225,7 @@ def spec_edf_to_npz(
         edf_dir=edf_dir,
         edf_template_name=edf_template_name,
         target_size=target_size,
+        **geometry_kw,
     )
     save_dict = {
         'diffraction': res['diffraction'],
@@ -2221,8 +2236,9 @@ def spec_edf_to_npz(
         'delta': res['delta'],
         'rocking_type': res['rocking_type'] or 'unknown',
     }
-    if 'voxel_size_nm' in res:
-        save_dict['voxel_size_nm'] = res['voxel_size_nm']
+    for k in ('voxel_size_nm', 'B_inv_A', 'A_nm', 'q_bragg_inv_A', 'q_peak_inv_A', 'energy_keV', 'geometry'):
+        if k in res:
+            save_dict[k] = res[k]
     np.savez_compressed(npz_path, **save_dict)
     print(f"  Saved: {npz_path}")
     return res

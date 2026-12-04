@@ -36,6 +36,19 @@ class AutoPhaseResult:
 # Data loading (supports both .npz and .h5)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def checkpoint_channels(ckpt):
+    # width a checkpoint was trained with: stored, or the output count of its first 3D conv
+    if isinstance(ckpt, (str, Path)):
+        ckpt = torch.load(ckpt, map_location='cpu', weights_only=False)
+    bc = ckpt.get('base_channels') if isinstance(ckpt, dict) else None
+    if bc: return int(bc)
+    sd = ckpt.get('model_state_dict', {}) if isinstance(ckpt, dict) else {}
+    for v in sd.values():
+        if hasattr(v, 'ndim') and v.ndim == 5 and v.shape[1] == 1:
+            return int(v.shape[0])
+    return None
+
+
 def load_input(path: str, target_size: int = 64,
                 apply_gap_mask: bool = True) -> tuple:
 
@@ -106,10 +119,11 @@ def nn_only_infer(
     t0 = time.time()
     device = torch.device(device or ('cuda' if torch.cuda.is_available() else 'cpu'))
 
-    # Load model
+    # Load model, at the width it was trained with
+    ckpt = torch.load(model_path, map_location='cpu', weights_only=False)
+    base_channels = checkpoint_channels(ckpt) or base_channels
     model = AutoPhaseNet3D(base_channels=base_channels,
                             enforce_oversampling=enforce_oversampling).to(device)
-    ckpt = torch.load(model_path, map_location='cpu', weights_only=False)
     model.load_state_dict(ckpt['model_state_dict'])
     model.eval()
 
@@ -498,10 +512,12 @@ def supervised_nn_infer(
     t0 = time.time()
     device = torch.device(device or ('cuda' if torch.cuda.is_available() else 'cpu'))
 
-    from cdi_st.nn_phase_model import CDI_NN
+    from cdi_st.nn_phase_model import CDI_NN, output_channels
 
-    model = CDI_NN(in_channels=1, base_channels=base_channels).to(device)
     ckpt = torch.load(model_path, map_location='cpu', weights_only=False)
+    base_channels = checkpoint_channels(ckpt) or base_channels
+    n_out = output_channels(ckpt['model_state_dict'])
+    model = CDI_NN(in_channels=1, out_channels=n_out, base_channels=base_channels).to(device)
     model.load_state_dict(ckpt['model_state_dict'])
     model.eval()
 
@@ -516,11 +532,27 @@ def supervised_nn_infer(
     x = torch.from_numpy(log_mag[None, None]).float().to(device)
 
     with torch.no_grad():
-        phase_pred = model(x)  # [1,1,N,N,N] in [-1,1]
+        out = model(x)  # [1, C, N, N, N]: phase in [-1, 1], density in [0, 1] if C = 2
 
-    phase = phase_pred[0, 0].cpu().numpy().astype(np.float32) * np.pi
+    phase = out[0, 0].cpu().numpy().astype(np.float32) * np.pi
+    if n_out > 1:
+        dens = out[0, 1].cpu().numpy().astype(np.float32)
+        from scipy.ndimage import label, binary_closing
+        lab, n_lab = label(dens > 0.5)
+        if n_lab:
+            cnt = np.bincount(lab.ravel()); cnt[0] = 0
+            support = binary_closing(lab == int(np.argmax(cnt)), iterations=1).astype(np.float32)
+            obj_unscaled = dens * support * np.exp(1j * phase)
+            F_max = float(np.abs(np.fft.fftn(obj_unscaled)).max())
+            obj = obj_unscaled * (magnitude.max() / F_max if F_max > 1e-12 else 1.0)
+            F = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(obj)))
+            return AutoPhaseResult(
+                object_3d=obj, amplitude=np.abs(obj).astype(np.float32), phase=phase, support=support,
+                error_metric=[_rf(np.abs(F), magnitude)], method='supervised_nn',
+                elapsed_seconds=time.time() - t0,
+            )
 
-    # Build amplitude from autocorrelation (this model doesn't predict amp)
+    # phase-only checkpoints: support and amplitude from the autocorrelation
     auto_corr = np.abs(np.fft.fftshift(np.fft.ifftn(
         np.fft.ifftshift(magnitude ** 2))))
     n_total = magnitude.size

@@ -172,6 +172,11 @@ epochs on 2,000+ samples. The best checkpoint is saved automatically.
 A 3D U-Net that predicts the phase field from the diffraction magnitude, trained
 against the ground-truth phase from the data generator.
 
+Since v0.4.0 it predicts the density as well as the phase and is trained with
+L = α‖ρ̂-ρ‖² + β‖φ̂-φ‖² + γ‖|F[ψ̂]|-|F_meas|‖² (defaults 1.0, 0.5, 0.1). The phase term
+is wrapped and ignores a global phase offset and the twin image; the Fourier term
+compares linear diffraction amplitudes.
+
 Use AutoPhase_NN when you don't trust your simulator's ground truth (or have
 none). Use CDI_NN when you have a high-fidelity simulator and want a direct
 mapping. Use both via **Both networks averaged** in the Reconstruction tab.
@@ -254,6 +259,46 @@ Controls:
   you drag and full quality follows when you stop; rotation and zoom are kept.
 - Mouse: left-drag rotate, right-drag pan, wheel zoom, double-click reset
 - Export PNG snapshot or VTI (ParaView)
+
+### Conventions and experimental geometry
+
+**Phase and strain.** CDI-St uses numpy's FFT, whose kernel is exp(-iq·r), so the
+reconstructed object is ρ(r)·exp(-iG·u(r)): the phase is φ = -G·u (Carnis et al.,
+Sci. Rep. 9, 17357, 2019). The strain shown along G is ε = ∂u_G/∂s = -(1/|G|)·∂φ/∂s,
+with s the coordinate along G. It is unchanged by the twin solution. Phase
+differences are taken from neighbour products of the complex object, so no
+unwrapping is needed; the surface layer is excluded.
+
+**Simulated strain fields** (all φ = -G·u, G = h b1 + k b2 + l b3):
+- radial gradient: u(r) = ε0·(|r|/R)·r, R half the mean particle size
+- screw dislocation along z: b the shortest lattice translation along z
+- line dislocations: isotropic infinite-medium field (Hirth & Lothe, 1982) for any
+  Burgers vector and line direction, given in lattice units [u v w] or by the
+  axis options
+- prismatic loops: solid-angle term (b/4π)·Ω·n, with the exact solid angle
+
+**ID01 SPEC/EDF data.** Give the direct-beam pixel and the detector distance from
+your detector calibration; the energy is read from the SPEC header (`nrj`, keV)
+unless you set it. Defaults from an old experiment are used with a warning. The
+converted .npz stores the sampling matrix B (∂q per index, at the Bragg peak), the
+real-space steps A = 2π·(B·diag(N))^(-T) and q at the Bragg peak. After a
+reconstruction, the object is resampled from the sheared basis A onto an
+orthogonal grid (Maddali et al., J. Appl. Cryst. 53, 393, 2020), so voxel size,
+shape and strain are in real space. Resampling to the model grid keeps the voxel
+size: the same q range on more or fewer points changes the field of view, and the
+oversampling with it.
+
+**Exports.** VTI (ParaView) holds |ρ|, φ, |∇φ| in rad/nm and, when G is known, the
+signed strain. CXI holds the complex object, its support, the voxel size and the
+basis, in the layout PyNX and cdiutils read. Exported figures follow the interface
+theme, dark or light, chosen on the start screen.
+
+### Pretrained weights
+
+Trained AutoPhase_NN and CDI_NN checkpoints can be found in here : https://doi.org/10.5281/zenodo.24826193
+(it is recommended to use AutoPhase_NN for better results)
+Load one with *Resume from checkpoint* in either network tab, or as the model in
+the Reconstruction tab; the network width is read from the checkpoint.
 
 ---
 

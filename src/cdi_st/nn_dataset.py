@@ -39,99 +39,71 @@ class BCDIDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, idx: int) -> dict:
-        """
-        Returns dict with keys: 'input', 'target_phase', 'support', 'metadata_path'
-        """
         fpath = self.files[idx]
 
-        # Load arrays
         data = np.load(fpath)
-        amplitude = data['amplitude'].astype(np.float32)    # [N, N, N]
-        phase = data['phase_true'].astype(np.float32)        # [N, N, N]
-        support = data['support'].astype(np.float32)         # [N, N, N]
+        amplitude = data['amplitude'].astype(np.float32)    # linear |F| = sqrt(I)
+        phase = data['phase_true'].astype(np.float32)        # object phase, rad
+        support = data['support'].astype(np.float32)
+        density = (data['density_true'].astype(np.float32) if 'density_true' in data.files
+                   else support.copy())
 
-        # ── Preprocessing ─────────────────────────────────────────────────
-
-        # Log-scale the amplitude and normalize to [0, 1]
-        log_amp = np.log10(amplitude + 1.0)
-        max_val = log_amp.max()
-        if max_val > 0:
-            log_amp = log_amp / max_val
-        # Store the normalization factor for reconstruction
-        amp_scale = max_val
-
-        # Normalize phase: divide by π to get [-1, 1] range
         if self.normalize_phase:
             phase = phase / np.pi
 
-        # ── Augmentation ──────────────────────────────────────────────────
-
         if self.augment:
-            log_amp, phase, support = self._augment(log_amp, phase, support)
+            amplitude, phase, support, density = _symmetry(
+                [amplitude, phase, support, density], np.random.default_rng())
 
-        # ── Convert to tensors ────────────────────────────────────────────
+        # network input: log-scaled amplitude in [0, 1]; the loss gets the linear one
+        log_amp = np.log10(amplitude + 1.0)
+        amp_scale = float(log_amp.max())
+        if amp_scale > 0:
+            log_amp = log_amp / amp_scale
+        if self.augment and np.random.random() < 0.3:
+            log_amp = np.clip(log_amp + np.random.normal(0, np.random.uniform(0.005, 0.02),
+                                                         log_amp.shape), 0, 1).astype(np.float32)
+        lin = amplitude / max(float(amplitude.max()), 1e-30)
 
-        # Add channel dimension: [N, N, N] → [1, N, N, N]
-        input_tensor = torch.from_numpy(log_amp[np.newaxis]).float()
-        phase_tensor = torch.from_numpy(phase[np.newaxis]).float()
-        support_tensor = torch.from_numpy(support[np.newaxis]).float()
-
+        t = lambda a: torch.from_numpy(np.ascontiguousarray(a)[np.newaxis]).float()
+        phase_tensor = t(phase)
+        lin_tensor = t(lin)
         return {
-            # Primary keys (for downstream code that uses these names)
-            'input': input_tensor,
+            'input': t(log_amp),
             'target_phase': phase_tensor,
-            'support': support_tensor,
+            'phase_true': phase_tensor,
+            'support': t(support),
+            'density': t(density),
+            'diff_amp': lin_tensor,
+            'amplitude': lin_tensor,
             'amp_scale': amp_scale,
             'file': str(fpath.name),
-            # Aliases needed by the GUI's supervised training worker.
-            # The GUI uses 'phase_true' (matches the .npz field name) and
-            # 'amplitude' (the raw amplitude for the FFT consistency loss in
-            # BCDIPhaseLoss). These point to the same tensors as 'target_phase'
-            # and to a raw-amplitude tensor respectively.
-            'phase_true': phase_tensor,
-            'amplitude': torch.from_numpy(amplitude[np.newaxis]).float(),
         }
 
-    def _augment(
-        self,
-        log_amp: np.ndarray,
-        phase: np.ndarray,
-        support: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        rng = np.random.default_rng()
 
-        # Random 90° rotations (0, 1, 2, or 3 times) for each axis pair
-        for axes in [(0, 1), (0, 2), (1, 2)]:
-            k = rng.integers(0, 4)
-            if k > 0:
-                log_amp = np.rot90(log_amp, k, axes)
-                phase = np.rot90(phase, k, axes)
-                support = np.rot90(support, k, axes)
+def _reflect(a, ax):
+    # r -> -r along one axis about the fftshift centre (index N//2)
+    return np.roll(np.flip(a, ax), 1 - a.shape[ax] % 2, axis=ax)
 
-        # Random flips along each axis
-        for axis in range(3):
-            if rng.random() < 0.5:
-                log_amp = np.flip(log_amp, axis)
-                phase = -np.flip(phase, axis)  # Phase inverts under flip!
-                support = np.flip(support, axis)
 
-        # Small additive noise on input (simulates measurement noise)
-        if rng.random() < 0.3:
-            noise_level = rng.uniform(0.005, 0.02)
-            log_amp = log_amp + rng.normal(0, noise_level, log_amp.shape).astype(np.float32)
-            log_amp = np.clip(log_amp, 0, 1)
-
-        # Ensure contiguous arrays after rot/flip
-        return (
-            np.ascontiguousarray(log_amp),
-            np.ascontiguousarray(phase),
-            np.ascontiguousarray(support),
-        )
+def _symmetry(arrays, rng):
+    # one random signed axis permutation about the fftshift centre, applied to the
+    # pattern and to the real-space arrays alike: psi(Pr) has |F|(Pq), so pairs stay
+    # consistent (a mirror does not change the sign of the phase)
+    perm = tuple(int(i) for i in rng.permutation(3))
+    flips = [ax for ax in range(3) if rng.random() < 0.5]
+    out = []
+    for a in arrays:
+        a = np.transpose(a, perm)
+        for ax in flips:
+            a = _reflect(a, ax)
+        out.append(np.ascontiguousarray(a))
+    return out
 
 
 def create_dataloaders(
     data_dir: str,
-    batch_size: int = 8,
+    batch_size: int = 4,
     val_fraction: float = 0.15,
     test_fraction: float = 0.05,
     num_workers: int = 4,

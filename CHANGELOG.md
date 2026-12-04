@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.4.0] - 2026-12-04
+
+### Changed
+
+- **Phase convention: φ = -G·u**, as numpy's FFT requires (Carnis et al., Sci. Rep. 9, 17357, 2019). Strain from experimental data now has the right sign, and simulated patterns are the true patterns of the given displacement.
+- Every simulated strain field uses the vector G = h b1 + k b2 + l b3, not |G|.
+- The strain type `edge_dislocation` is now `screw_dislocation`, which is what it always computed. The old name still works.
+- Radial strain model: u(r) = ε0·(|r|/R)·r.
+- Training data: dislocations use lattice Burgers vectors and slip-plane line directions. Each sample records b, the line direction and g·b.
+- CDI_NN predicts density and phase and is trained with L = α‖ρ̂-ρ‖² + β‖φ̂-φ‖² + γ‖|F[ψ̂]|-|F_meas|‖²: linear diffraction amplitude, wrapped phase difference that ignores a global offset and the twin image, and augmentations that keep input and targets consistent. Defaults (α, β, γ) = (1.0, 0.5, 0.1), batch size 4. Phase-only checkpoints still load.
+
+### Added
+
+- Full isotropic dislocation field (Hirth & Lothe) with any Burgers vector and line direction, in the diffraction and in the atom view.
+- ID01 SPEC/EDF: energy read from the SPEC header; direct beam, distance and pixel size as inputs; voxel size from the full 3D sampling geometry.
+- Real-space orthogonalisation of detector-frame reconstructions (Maddali et al., J. Appl. Cryst. 53, 393, 2020).
+- Signed strain along G in the 3D viewer, the 2D slices and the VTI export. |∇φ| is now given in rad/nm.
+- Diffractometer presets for ID01 and P10.
+- CXI export, a light theme for exported figures, and an optional dead-time model.
+- Checkpoints load at the width they were trained with.
+- `tests/test_physics.py`, `scripts/benchmark_hybrid.py`, and a class-fraction report for training sets.
+- **Light mode is available !** Light mode for the whole interface, exported figures follow the chosen theme.
+
+### Fixed
+
+- Prismatic loops: the solid angle is exact, with no jump at the loop radius.
+- The random strain field was the same in every sample.
+- Command-line dataset generation failed on every sample.
+- Resampling to the model grid no longer changes the voxel size.
+- The simulation grid matches the FFT sampling.
+- Angular offset with a strained or shaped crystal no longer crashes.
+- CDI_NN did not learn: the log-scaled input was used as the measured amplitude and the predicted phase collapsed to a constant.
+
+### Known issues
+
+- P10 conversion does not compute the voxel size yet.
+- Loops use the solid-angle term of the displacement only.
+- Some VTI export in 2D.
+
 ## [0.3.4] - 2026-11-23
 
 ### Fixed

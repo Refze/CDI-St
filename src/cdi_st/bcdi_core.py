@@ -13,8 +13,8 @@ try:
     import xrayutilities as xu; _HAS_XU=True
 except: xu=None; _HAS_XU=False
 warnings.filterwarnings('ignore')
-if __package__: from . import facets, ortho
-else: import facets, ortho
+if __package__: from . import facets, ortho, defects, theme as _th
+else: import facets, ortho, defects, theme as _th
 
 def _6c_R3m(z):
     return [[0,0,z%1],[2/3,1/3,(z+1/3)%1],[1/3,2/3,(z+2/3)%1],[0,0,(1-z)%1],[2/3,1/3,(1-z+1/3)%1],[1/3,2/3,(1-z+2/3)%1]]
@@ -136,14 +136,23 @@ def find_preset(q):
     return None
 
 class DislocationConfig:
-    def __init__(self,dtype='edge',pos_frac=(.5,.5),line_dir='Z',b_angstrom=None,nu=.3,b_edge=None,b_screw=None):
+    # b_vec, line_vec: Cartesian (A) in the crystal frame; when both are given they
+    # replace dtype/line_dir/b_angstrom/b_edge/b_screw
+    def __init__(self,dtype='edge',pos_frac=(.5,.5),line_dir='Z',b_angstrom=None,nu=.3,b_edge=None,b_screw=None,b_vec=None,line_vec=None):
         self.dtype=dtype;self.pos_frac=pos_frac;self.line_dir=line_dir;self.b_angstrom=b_angstrom;self.nu=nu;self.b_edge=b_edge;self.b_screw=b_screw
+        self.b_vec=None if b_vec is None else np.asarray(b_vec,float);self.line_vec=None if line_vec is None else np.asarray(line_vec,float)
+
+def _loop_normal(dl):
+    v=getattr(dl,'normal_vec',None)
+    if v is not None: return defects._unit(v)
+    return {'X':np.array([1.,0,0]),'Y':np.array([0,1.,0]),'Z':np.array([0,0,1.])}[dl.normal]
 
 class DislocationLoopConfig:
     def __init__(self,center_frac=(.5,.5,.5),radius_angstrom=20.,b_angstrom=None,
-                 normal='Z',nu=.3):
+                 normal='Z',nu=.3,normal_vec=None):
         self.center_frac=center_frac;self.radius_angstrom=radius_angstrom
         self.b_angstrom=b_angstrom;self.normal=normal;self.nu=nu
+        self.normal_vec=None if normal_vec is None else np.asarray(normal_vec,float)
 
 class BCDIConfig:
     HC_KEV_ANG=12.3984
@@ -242,47 +251,20 @@ class CrystalBuilder:
         if dc is None or self.supercell_positions_ang is None: return
         pos_ideal=self.supercell_positions_ang.copy();pos=pos_ideal.copy()
         center=(pos.max(0)+pos.min(0))/2.;ext=pos.max(0)-pos.min(0)+1e-10
-        b=dc.b_angstrom if dc.b_angstrom else self.config.LATTICE_A;nu=dc.nu
-        px=center[0]+(dc.pos_frac[0]-0.5)*ext[0];py=center[1]+(dc.pos_frac[1]-0.5)*ext[1]
-        if dc.line_dir=='Z': DX=pos[:,0]-px;DY=pos[:,1]-py;di=(0,1)
-        elif dc.line_dir=='Y': DX=pos[:,0]-px;DY=pos[:,2]-py;di=(0,2)
-        else: DX=pos[:,1]-px;DY=pos[:,2]-py;di=(1,2)
-        R2=DX**2+DY**2+1e-20;theta=np.arctan2(DY,DX)
-        if dc.dtype=='edge': pos[:,di[0]]+=(b/(2*np.pi))*(theta+DX*DY/(2*(1-nu)*R2))
-        elif dc.dtype=='screw': la={'Z':2,'Y':1,'X':0}[dc.line_dir];pos[:,la]+=(b/(2*np.pi))*theta
-        elif dc.dtype=='mixed':
-            be=dc.b_edge if dc.b_edge else b*.866;bs=dc.b_screw if dc.b_screw else b*.5
-            pos[:,di[0]]+=(be/(2*np.pi))*(theta+DX*DY/(2*(1-nu)*R2));la={'Z':2,'Y':1,'X':0}[dc.line_dir];pos[:,la]+=(bs/(2*np.pi))*theta
+        bv,xi=defects.dislocation_vectors(dc,self.config);o=defects.dislocation_origin(dc,center,ext,bv,xi)
+        u=defects.dislocation_displacement(pos[:,0],pos[:,1],pos[:,2],bv,xi,o,dc.nu)
+        for i in range(3): pos[:,i]+=u[i]
         self.supercell_positions_ang=pos;self._displacement_magnitudes=np.linalg.norm(pos-pos_ideal,axis=1)
     def apply_dislocation_loop(self):
-        """Prismatic dislocation loop: u(r) = (b/4pi)*Omega(r) where Omega is solid angle."""
+        # prismatic loop, solid-angle term of the Burgers formula: u = (b/4pi)*Omega*n
         dl=self.config.DISLOCATION_LOOP
         if dl is None or self.supercell_positions_ang is None: return
         pos_ideal=self.supercell_positions_ang.copy();pos=pos_ideal.copy()
         center=(pos.max(0)+pos.min(0))/2.;ext=pos.max(0)-pos.min(0)+1e-10
-        b=dl.b_angstrom if dl.b_angstrom else self.config.LATTICE_A;R=dl.radius_angstrom
-        cx=center[0]+(dl.center_frac[0]-0.5)*ext[0]
-        cy=center[1]+(dl.center_frac[1]-0.5)*ext[1]
-        cz=center[2]+(dl.center_frac[2]-0.5)*ext[2]
-        ndir={'X':np.array([1,0,0]),'Y':np.array([0,1,0]),'Z':np.array([0,0,1])}[dl.normal]
-        # Vector from loop center to each atom
-        dx=pos[:,0]-cx;dy=pos[:,1]-cy;dz=pos[:,2]-cz
-        d_along=dx*ndir[0]+dy*ndir[1]+dz*ndir[2]
-        perp_x=dx-d_along*ndir[0];perp_y=dy-d_along*ndir[1];perp_z=dz-d_along*ndir[2]
-        rho=np.sqrt(perp_x**2+perp_y**2+perp_z**2)
-        # Solid angle: Omega = 2*pi*sign(d)*(1 - |d|/sqrt(d^2+R^2)) for rho<R (inside)
-        #              Omega ~ pi*R^2*d/(d^2+rho^2)^(3/2) for rho>R (outside)
-        dist2=d_along**2+1e-20
-        inside=rho<R
-        Omega=np.zeros(len(pos))
-        # Inside the loop projection
-        Omega[inside]=2*np.pi*np.sign(d_along[inside]+1e-30)*(1-np.abs(d_along[inside])/np.sqrt(dist2[inside]+R**2))
-        # Outside: approximate
-        r3=(dist2[~inside]+rho[~inside]**2)**1.5+1e-30
-        Omega[~inside]=np.pi*R**2*d_along[~inside]/r3
-        # Displacement: u = b/(4*pi) * Omega along normal
-        u_mag=b/(4*np.pi)*Omega
-        pos[:,0]+=u_mag*ndir[0];pos[:,1]+=u_mag*ndir[1];pos[:,2]+=u_mag*ndir[2]
+        b=dl.b_angstrom if dl.b_angstrom else self.config.LATTICE_A
+        c=center+(np.asarray(dl.center_frac,float)-0.5)*ext;n=_loop_normal(dl)
+        u_mag=b/(4*np.pi)*defects.loop_solid_angle(pos[:,0],pos[:,1],pos[:,2],c,n,dl.radius_angstrom)
+        for i in range(3): pos[:,i]+=u_mag*n[i]
         self.supercell_positions_ang=pos;self._displacement_magnitudes=np.linalg.norm(pos-pos_ideal,axis=1)
     def get_pmg_structure(self):
         if self.pmg_structure is None: self.build()
@@ -405,10 +387,17 @@ class ReflectionCalculator:
                 t=(int(h),int(k),int(l));m=df[df['_cls'].apply(lambda f:t in f)]
             if len(m)==0: raise ValueError(f'Reflection ({h} {k} {l}) not found')
             sel=m.iloc[0]
+        # 'hkl' is the reflection asked for (it sets the direction of G), 'hkl_rep' the stored
+        # family member; |F| is for the requested hkl, as Bijvoet pairs differ (f'')
+        req=tuple(int(x) for x in (hkl if hkl is not None else sel.get('hkl_canonical',sel['hkl'])))
+        c=self.config;stol=np.sin(np.radians(sel['_tt']/2.))/c.wavelength_angstrom
+        F2=float(np.abs(self._F(req[0],req[1],req[2],c.BEAM_ENERGY_KEV*1e3,stol))**2)
+        G=defects.g_vector(c,req)
         # full-precision values; the rounded columns are for display only
-        return{'hkl':sel['hkl'],'hkl_str':sel.get('hkl_display',sel['hkl_str']),'hkl_raw':sel['hkl_str'],
+        return{'hkl':req,'hkl_rep':tuple(int(x) for x in sel['hkl']),'hkl_str':f'({req[0]} {req[1]} {req[2]})',
+               'hkl_family':sel.get('hkl_display',sel['hkl_str']),'hkl_raw':sel['hkl_str'],
                'd_hkl':float(sel['_d']),'theta_B_rad':np.radians(sel['_tt']/2.),'two_theta_rad':np.radians(sel['_tt']),
-               'q_magnitude':float(sel['_q']),'F_squared':float(sel['_F2']),'LP_factor':float(sel['_LP']),
+               'q_magnitude':float(np.linalg.norm(G)),'G_vector':G,'F_squared':F2,'LP_factor':float(sel['_LP']),
                'intensity_norm':float(sel['I_norm'])}
 
 class BCDISimulator:
@@ -423,44 +412,47 @@ class BCDISimulator:
         sx=k0*(c.SOURCE_SIZE_H_UM*1e4)/RA/dx if dx>0 and RA>0 else 0.;sy=k0*(c.SOURCE_SIZE_V_UM*1e4)/RA/dy if dy>0 and RA>0 else 0.;sz=k0*c.MONOCHR_BANDWIDTH/dz if dz>0 else 0.
         if max(sx,sy,sz)<.1: return vol
         return gaussian_filter(vol.astype(np.float64),sigma=[sx,sy,sz]).astype(np.float32)
+    def _G(self):
+        G=self.reflection.get('G_vector')
+        return np.asarray(G if G is not None else defects.g_vector(self.config,self.reflection['hkl']),float)
+    @staticmethod
+    def _axis(N,L):
+        # DFT-consistent sampling: step L/N, zero at index N//2 (the ifftshift origin)
+        return ((np.arange(N)-N//2)*(L/N)).astype(np.float32)
     def _displacement(self,N,tA,OS):
-        cfg=self.config;G=self.reflection['q_magnitude'];ext=tA*OS
-        x=np.linspace(-ext[0]/2,ext[0]/2,N,dtype=np.float32);y=np.linspace(-ext[1]/2,ext[1]/2,N,dtype=np.float32);z=np.linspace(-ext[2]/2,ext[2]/2,N,dtype=np.float32)
-        X,Y,Z=np.meshgrid(x,y,z,indexing='ij');phase=np.zeros((N,N,N),np.float32);eps=cfg.STRAIN_MAGNITUDE
-        if cfg.STRAIN_TYPE=='radial_gradient': phase+=G*eps*np.sqrt(X**2+Y**2+Z**2)
-        elif cfg.STRAIN_TYPE=='edge_dislocation': phase+=G*(cfg.LATTICE_A/(2*np.pi))*np.arctan2(Y,X+1e-10)
-        elif cfg.STRAIN_TYPE=='random':
-            from scipy.ndimage import gaussian_filter as gf;np.random.seed(42);raw=gf(np.random.randn(N,N,N).astype(np.float32),sigma=N/8);raw/=np.abs(raw).max()+1e-12;phase+=G*eps*np.mean(tA)/2.*raw
+        # phase of the object, PHASE_SIGN*G.u(r), with G = h b1 + k b2 + l b3 in the crystal frame
+        cfg=self.config;G=self._G();sg=defects.PHASE_SIGN;ext=tA*OS
+        X,Y,Z=np.meshgrid(*[self._axis(N,ext[i]) for i in range(3)],indexing='ij')
+        phase=np.zeros((N,N,N),np.float32);eps=cfg.STRAIN_MAGNITUDE;st=cfg.STRAIN_TYPE
+        Gx,Gy,Gz=(float(v) for v in G)
+        if st=='radial_gradient':
+            # u(r) = eps*(|r|/R)*r with R half the mean particle size
+            R=0.5*float(np.mean(tA))
+            phase+=sg*eps/R*np.sqrt(X**2+Y**2+Z**2)*(Gx*X+Gy*Y+Gz*Z)
+        elif st in('screw_dislocation','edge_dislocation'):
+            # screw along z through the centre, b = shortest lattice translation along z
+            bz=defects.shortest_along(cfg,[0,0,1]) or cfg.LATTICE_A
+            phase+=sg*Gz*(bz/(2*np.pi))*np.arctan2(Y,X)
+        elif st=='random':
+            # smooth random vector displacement, |u| up to eps*R
+            from scipy.ndimage import gaussian_filter as gf
+            rng=np.random.default_rng(getattr(cfg,'STRAIN_SEED',42));R=0.5*float(np.mean(tA))
+            for g in(Gx,Gy,Gz):
+                w=gf(rng.standard_normal((N,N,N)).astype(np.float32),sigma=N/8);w/=np.abs(w).max()+1e-12
+                phase+=np.float32(sg*g*eps*R)*w
         dc=cfg.DISLOCATION
         if dc is not None:
-            b=dc.b_angstrom if dc.b_angstrom else cfg.LATTICE_A;nu=dc.nu
-            px=(dc.pos_frac[0]-0.5)*tA[0];py=(dc.pos_frac[1]-0.5)*tA[1]
-            if dc.line_dir=='Z': DX,DY=X-px,Y-py
-            elif dc.line_dir=='Y': DX,DY=X-px,Z-py
-            else: DX,DY=Y-px,Z-py
-            R2=DX**2+DY**2+1e-20;theta=np.arctan2(DY,DX)
-            if dc.dtype=='edge': phase+=G*(b/(2*np.pi))*(theta+DX*DY/(2*(1-nu)*R2))
-            elif dc.dtype=='screw': phase+=G*(b/(2*np.pi))*theta
-            elif dc.dtype=='mixed':
-                be=dc.b_edge if dc.b_edge else b*.866;bs=dc.b_screw if dc.b_screw else b*.5
-                phase+=G*((be/(2*np.pi))*(theta+DX*DY/(2*(1-nu)*R2))+(bs/(2*np.pi))*theta)
+            bv,xi=defects.dislocation_vectors(dc,cfg);o=defects.dislocation_origin(dc,np.zeros(3),tA,bv,xi)
+            u=defects.dislocation_displacement(X,Y,Z,bv,xi,o,dc.nu)
+            phase+=sg*(Gx*u[0]+Gy*u[1]+Gz*u[2])
         dl=cfg.DISLOCATION_LOOP
         if dl is not None:
-            b=dl.b_angstrom if dl.b_angstrom else cfg.LATTICE_A;R_loop=dl.radius_angstrom
-            lcx=(dl.center_frac[0]-0.5)*tA[0];lcy=(dl.center_frac[1]-0.5)*tA[1];lcz=(dl.center_frac[2]-0.5)*tA[2]
-            ndir={'X':np.array([1,0,0]),'Y':np.array([0,1,0]),'Z':np.array([0,0,1])}[dl.normal]
-            d_along=(X-lcx)*ndir[0]+(Y-lcy)*ndir[1]+(Z-lcz)*ndir[2]
-            perp2=(X-lcx)**2+(Y-lcy)**2+(Z-lcz)**2-d_along**2
-            rho=np.sqrt(np.maximum(perp2,0))
-            inside=rho<R_loop;dist2=d_along**2+1e-20
-            Omega=np.zeros_like(X)
-            Omega[inside]=2*np.pi*np.sign(d_along[inside]+1e-30)*(1-np.abs(d_along[inside])/np.sqrt(dist2[inside]+R_loop**2))
-            r3=(dist2[~inside]+rho[~inside]**2)**1.5+1e-30
-            Omega[~inside]=np.pi*R_loop**2*d_along[~inside]/r3
-            phase+=G*(b/(4*np.pi))*Omega
+            b=dl.b_angstrom if dl.b_angstrom else cfg.LATTICE_A;n=_loop_normal(dl)
+            c=(np.asarray(dl.center_frac,float)-0.5)*tA
+            phase+=sg*float(G@n)*(b/(4*np.pi))*defects.loop_solid_angle(X,Y,Z,c,n,dl.radius_angstrom)
         return phase.astype(np.float32)
     def _sup(self,N,OS):
-        h=.5/OS;x=np.linspace(-.5,.5,N,np.float32);X,Y,Z=np.meshgrid(x,x,x,indexing='ij');s=self.config.PARTICLE_SHAPE
+        h=.5/OS;x=self._axis(N,1.);X,Y,Z=np.meshgrid(x,x,x,indexing='ij');s=self.config.PARTICLE_SHAPE
         if s=='cylinder': return(np.sqrt(X**2+Y**2)<=h)&(np.abs(Z)<=h)
         if s=='sphere': return np.sqrt(X**2+Y**2+Z**2)<=h
         if s=='hexagonal':
@@ -483,7 +475,7 @@ class BCDISimulator:
                 delta_th=np.radians(c.ANGULAR_OFFSET_DEG/2.)
                 delta_q=(4*np.pi/c.wavelength_angstrom)*np.cos(self.reflection['theta_B_rad'])*delta_th
                 # Phase ramp along first spatial axis
-                rx=np.linspace(-ext[0]/2,ext[0]/2,N,dtype=np.float32)
+                rx=self._axis(N,tA[0]*OS)
                 phase_ramp=np.exp(1j*delta_q*rx)[:,None,None]
                 psi=psi*phase_ramp
             pq=np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(psi)))
@@ -509,13 +501,19 @@ class BCDISimulator:
 
 def add_experimental_noise(vol,n_photons=None,photon_mode='total',poisson=True,air_scatter=0,
                            readout_noise=0,dark_cps=0,exposure_s=1.,dead_pixels_frac=0,
-                           hot_pixels_frac=0,counting=True,seed=42):
+                           hot_pixels_frac=0,counting=True,seed=42,dead_time_s=0.):
+    # dead_time_s > 0: paralysable counter with exposure exposure_s, applied to the
+    # expected counts before the Poisson draw (needs a photon budget to set the rate)
     rng=np.random.default_rng(seed);out=np.asarray(vol,np.float64)
     if air_scatter>0:
         N=out.shape[0];c=N//2;r0=max(1,N//4);x=np.arange(N)-c;QX,QY,QZ=np.meshgrid(x,x,x,indexing='ij')
         rn=(QX**2+QY**2+QZ**2)/(r0**2+1e-10);out=out+max(1.,out.max())*air_scatter*1e-6/(1.+rn**2)
+    dt=dead_time_s and dead_time_s>0 and n_photons and n_photons>0
     if n_photons and n_photons>0:
-        out=ortho.apply_photons(out,n_photons,photon_mode,poisson=poisson,seed=seed).astype(np.float64)
+        out=ortho.apply_photons(out,n_photons,photon_mode,poisson=poisson and not dt,seed=seed).astype(np.float64)
+        if dt:
+            out=ortho.apply_dead_time(out,dead_time_s,exposure_s)
+            if poisson: out=rng.poisson(np.clip(out,0,1e15)).astype(np.float64)
     elif poisson:
         sc=1e6/max(1,out.max());out=rng.poisson(np.clip(out*sc,0,1e12)).astype(np.float64)/sc
     return ortho.detector_noise(out,dark_cps=dark_cps,exposure_s=exposure_s,
@@ -546,7 +544,8 @@ def export_measurement(sim,refl,cfg,filepath,noise_opts=None):
     vol=sim.diff_volume.copy()
     if noise_opts: vol=add_experimental_noise(vol,**noise_opts)
     data={'diffraction_volume':vol,'qx':sim.q_grids['qx'],'qy':sim.q_grids['qy'],'qz':sim.q_grids['qz'],
-          'hkl':np.array(refl['hkl']),'d_hkl':refl['d_hkl'],'two_theta':np.degrees(refl['two_theta_rad']),
+          'hkl':np.array(refl['hkl']),'G_vector':np.asarray(refl.get('G_vector',defects.g_vector(cfg,refl['hkl'])),float),
+          'phase_sign':defects.PHASE_SIGN,'d_hkl':refl['d_hkl'],'two_theta':np.degrees(refl['two_theta_rad']),
           'energy_keV':cfg.BEAM_ENERGY_KEV,'wavelength_A':cfg.wavelength_angstrom,
           'material':cfg.MATERIAL_NAME,'space_group':cfg.SPACE_GROUP,
           'lattice_a':cfg.LATTICE_A,'lattice_b':cfg.LATTICE_B,'lattice_c':cfg.LATTICE_C,
@@ -556,7 +555,8 @@ def export_measurement(sim,refl,cfg,filepath,noise_opts=None):
           'beam_size_um':cfg.BEAM_SIZE_UM,'oversampling':cfg.TARGET_OVERSAMPLING,
           'n_photons':getattr(cfg,'N_PHOTONS',0),'photon_mode':getattr(cfg,'PHOTON_MODE','total'),
           'q_frame':getattr(cfg,'Q_FRAME','lab'),'detector_counting':getattr(cfg,'DET_COUNTING',True),
-          'particle_size_nm':cfg.particle_size_nm}
+          'particle_size_nm':cfg.particle_size_nm,
+          'voxel_size_nm':np.asarray(cfg.particle_size_angstrom*cfg.TARGET_OVERSAMPLING/cfg.DETECTOR_N_PIXELS/10.,np.float32)}
     if filepath.endswith('.h5') or filepath.endswith('.hdf5'):
         import h5py
         with h5py.File(filepath,'w') as f:
@@ -576,7 +576,7 @@ def _sr(label,sid,mn,mx,val,step,jsfn,unit='%'):
 
 def _loading_html(title="Rendering 3D..."):
 
-    return f'''<div id="loadOvr" style="position:fixed;top:0;left:0;width:100%;height:100%;background:#0d0e12;z-index:99999;display:flex;align-items:center;justify-content:center;flex-direction:column"><div style="color:#4f98a3;font-size:16px;font-weight:700;margin-bottom:20px">{title}</div><div style="width:220px;height:6px;background:#161b22;border-radius:3px;overflow:hidden"><div id="loadBar" style="width:0%;height:100%;background:#4f98a3;border-radius:3px;transition:width 0.3s"></div></div><div id="loadPct" style="color:#8b949e;font-size:11px;margin-top:8px">0%</div></div><script>(function(){{var b=document.getElementById("loadBar"),t=document.getElementById("loadPct"),o=document.getElementById("loadOvr"),p=0;var iv=setInterval(function(){{p=Math.min(p+2+Math.random()*4,90);b.style.width=p+"%";t.innerText=Math.round(p)+"%"}},200);function done(){{clearInterval(iv);b.style.width="100%";t.innerText="100%";setTimeout(function(){{o.style.opacity="0";o.style.transition="opacity 0.3s";setTimeout(function(){{o.style.display="none"}},350)}},200)}};var gd=document.querySelector(".plotly-graph-div");if(gd&&gd.on)gd.on("plotly_afterplot",done);setTimeout(done,8000)}})();</script>'''
+    return _th.c(f'''<div id="loadOvr" style="position:fixed;top:0;left:0;width:100%;height:100%;background:#0d0e12;z-index:99999;display:flex;align-items:center;justify-content:center;flex-direction:column"><div style="color:#4f98a3;font-size:16px;font-weight:700;margin-bottom:20px">{title}</div><div style="width:220px;height:6px;background:#161b22;border-radius:3px;overflow:hidden"><div id="loadBar" style="width:0%;height:100%;background:#4f98a3;border-radius:3px;transition:width 0.3s"></div></div><div id="loadPct" style="color:#8b949e;font-size:11px;margin-top:8px">0%</div></div><script>(function(){{var b=document.getElementById("loadBar"),t=document.getElementById("loadPct"),o=document.getElementById("loadOvr"),p=0;var iv=setInterval(function(){{p=Math.min(p+2+Math.random()*4,90);b.style.width=p+"%";t.innerText=Math.round(p)+"%"}},200);function done(){{clearInterval(iv);b.style.width="100%";t.innerText="100%";setTimeout(function(){{o.style.opacity="0";o.style.transition="opacity 0.3s";setTimeout(function(){{o.style.display="none"}},350)}},200)}};var gd=document.querySelector(".plotly-graph-div");if(gd&&gd.on)gd.on("plotly_afterplot",done);setTimeout(done,8000)}})();</script>''')
 
 def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=False,show_strain=False,show_dislocation=False):
     import plotly.graph_objects as go
@@ -596,17 +596,17 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
             p_d=pos[displaced_mask];d_d=disp[displaced_mask]
             traces.append(go.Scatter3d(x=p_d[:,0],y=p_d[:,1],z=p_d[:,2],mode='markers',name='Displaced',
                 marker=dict(size=atom_size+1,color=d_d,colorscale='Turbo',cmin=0,cmax=disp.max(),
-                    showscale=True,colorbar=dict(title='|u| (A)',thickness=12,len=0.6,x=0.02),opacity=.95,line=dict(width=0)),
+                    showscale=True,colorbar=dict(title='|u| (A)',thickness=12,len=0.6,x=0.02),opacity=.95,line=_th.pick(dict(width=0),dict(width=1,color='rgba(40,32,24,.45)'))),
                 hovertemplate='|u|=%{marker.color:.3f} A<extra></extra>'));nat+=1
     elif show_strain and disp is not None and disp.max()>1e-6:
         traces.append(go.Scatter3d(x=pos[:,0],y=pos[:,1],z=pos[:,2],mode='markers',name='Displacement',
             marker=dict(size=atom_size,color=disp,colorscale='Inferno',cmin=0,cmax=disp.max(),
-                showscale=True,colorbar=dict(title='|u| (A)',thickness=12,len=0.6,x=0.02),opacity=.9,line=dict(width=0)),
+                showscale=True,colorbar=dict(title='|u| (A)',thickness=12,len=0.6,x=0.02),opacity=.9,line=_th.pick(dict(width=0),dict(width=1,color='rgba(40,32,24,.45)'))),
             hovertemplate='|u|=%{marker.color:.3f} A<extra></extra>'));nat=1
     else:
         for s in dict.fromkeys(sp):
             m=sa==s;p_=pos[m]
-            traces.append(go.Scatter3d(x=p_[:,0],y=p_[:,1],z=p_[:,2],mode='markers',name=s,marker=dict(size=atom_size,color=CPK.get(s,'#AAA'),opacity=.85,line=dict(width=0)),hovertemplate=f'<b>{s}</b><br>%{{x:.2f}},%{{y:.2f}},%{{z:.2f}}<extra></extra>'));nat+=1
+            traces.append(go.Scatter3d(x=p_[:,0],y=p_[:,1],z=p_[:,2],mode='markers',name=s,marker=dict(size=atom_size,color=CPK.get(s,'#AAA'),opacity=.85,line=_th.pick(dict(width=0),dict(width=1,color='rgba(40,32,24,.45)'))),hovertemplate=f'<b>{s}</b><br>%{{x:.2f}},%{{y:.2f}},%{{z:.2f}}<extra></extra>'));nat+=1
     bond_trace_idx=-1
     if show_bonds:
         cfg=builder.config;M=cfg.lattice_vectors_cartesian;nb=len(cfg.BASIS_COORDS)
@@ -619,14 +619,14 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
             if 0<len(pairs)<500000:
                 bx,by,bz=[],[],[]
                 for i,j in pairs: bx+=[pos[i,0],pos[j,0],None];by+=[pos[i,1],pos[j,1],None];bz+=[pos[i,2],pos[j,2],None]
-                traces.append(go.Scatter3d(x=bx,y=by,z=bz,mode='lines',name='Bonds',line=dict(color='rgba(255,255,255,0.25)',width=1),hoverinfo='skip'));bond_trace_idx=len(traces)-1
+                traces.append(go.Scatter3d(x=bx,y=by,z=bz,mode='lines',name='Bonds',line=dict(color=_th.c('rgba(255,255,255,0.25)'),width=1),hoverinfo='skip'));bond_trace_idx=len(traces)-1
     cfg=builder.config;M=cfg.lattice_vectors_cartesian;nx,ny,nz=cfg.SUPERCELL_MULT
     v=np.array([[i,j,k] for i in(0,nx) for j in(0,ny) for k in(0,nz)],float);corners=v@M
     edges=[(0,1),(0,2),(0,4),(1,3),(1,5),(2,3),(2,6),(4,5),(4,6),(3,7),(5,7),(6,7)]
     ex,ey,ez=[],[],[]
     for i,j in edges: ex+=[corners[i,0],corners[j,0],None];ey+=[corners[i,1],corners[j,1],None];ez+=[corners[i,2],corners[j,2],None]
-    traces.append(go.Scatter3d(x=ex,y=ey,z=ez,mode='lines',line=dict(color='#FFF',width=2),opacity=.5,hoverinfo='skip',showlegend=False))
-    sz=cfg.particle_size_nm;ax=dict(backgroundcolor='#0a0d12',gridcolor='rgba(255,255,255,.08)',showbackground=True,color='#c0c4cc',zeroline=False)
+    traces.append(go.Scatter3d(x=ex,y=ey,z=ez,mode='lines',line=dict(color=_th.pick('#FFF','#5c5446'),width=2),opacity=.5,hoverinfo='skip',showlegend=False))
+    sz=cfg.particle_size_nm;ax=dict(backgroundcolor=_th.c('#0a0d12'),gridcolor=_th.c('rgba(255,255,255,.08)'),showbackground=True,color=_th.c('#c0c4cc'),zeroline=False)
     dc=cfg.DISLOCATION;dl=cfg.DISLOCATION_LOOP
     ds=""
     if dc: ds=f" | disl:{dc.dtype}@({dc.pos_frac[0]:.2f},{dc.pos_frac[1]:.2f})"
@@ -634,7 +634,7 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
     fig=go.Figure(data=traces)
     # Camera: for hex/layered systems, tilt to show lateral arrangement
     cam=dict(eye=dict(x=1.6,y=0.4,z=0.8)) if cfg.LATTICE_GAMMA==120 else dict(eye=dict(x=1.25,y=1.25,z=1.25))
-    fig.update_layout(title=dict(text=f'{cfg.MATERIAL_NAME} {nx}x{ny}x{nz} {sz[0]:.1f}x{sz[1]:.1f}x{sz[2]:.1f}nm {len(pos):,}atoms{ds}',font=dict(size=12,color='#c0c4cc'),x=.5,xanchor='center'),scene=dict(xaxis=dict(**ax,title='x(A)'),yaxis=dict(**ax,title='y(A)'),zaxis=dict(**ax,title='z(A)'),aspectmode='data',camera=cam,bgcolor='#0a0d12'),paper_bgcolor='#0d0e12',font=dict(family='Consolas,monospace',size=11,color='#c0c4cc'),legend=dict(bgcolor='rgba(15,15,20,.8)',bordercolor='rgba(255,255,255,.15)',borderwidth=1,font=dict(size=10)),margin=dict(l=0,r=0,t=40,b=0),template='plotly_dark')
+    fig.update_layout(title=dict(text=f'{cfg.MATERIAL_NAME} {nx}x{ny}x{nz} {sz[0]:.1f}x{sz[1]:.1f}x{sz[2]:.1f}nm {len(pos):,}atoms{ds}',font=dict(size=12,color=_th.c('#c0c4cc')),x=.5,xanchor='center'),scene=dict(xaxis=dict(**ax,title='x(A)'),yaxis=dict(**ax,title='y(A)'),zaxis=dict(**ax,title='z(A)'),aspectmode='data',camera=cam,bgcolor=_th.c('#0a0d12')),paper_bgcolor=_th.c('#0d0e12'),font=dict(family='Consolas,monospace',size=11,color=_th.c('#c0c4cc')),legend=dict(bgcolor=_th.c('rgba(15,15,20,.8)'),bordercolor=_th.c('rgba(255,255,255,.15)'),borderwidth=1,font=dict(size=10)),margin=dict(l=0,r=0,t=40,b=0),template=_th.plotly_template())
     html=fig.to_html(include_plotlyjs=True,full_html=True,config={'displaylogo':False})
     # Loading overlay with fallback timeout (dismisses after 8s max)
     idxs=str(list(range(nat)));bond_js="";bond_js_fn=""
@@ -646,7 +646,7 @@ def lattice_html_with_controls(builder,max_atoms=50000,atom_size=3,show_bonds=Fa
         dm=f"{disp.max():.2f}";strain_ctrl=_sr("Strain min","smin","0",dm,"0","0.01","updSmin","A")+_sr("Strain max","smax","0",dm,dm,"0.01","updSmax","A")
     PANEL=_SL+f'<div style="font-size:12px;font-weight:700;margin-bottom:10px;color:#4f98a3">Lattice View</div>'+_sr("Atom size","asz","1","12",str(atom_size),"1","updSz","")+strain_ctrl+bond_js+f'</div><script>(function(){{var gd=document.querySelector(".plotly-graph-div");window.updSz=function(v){{document.getElementById("aszV").innerText=v;Plotly.restyle(gd,{{"marker.size":parseInt(v)}},{idxs})}};{bond_js_fn}if(document.getElementById("smin")){{window.updSmin=function(v){{document.getElementById("sminV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmin":Number(v)}},[0])}};window.updSmax=function(v){{document.getElementById("smaxV").innerText=v+"A";Plotly.restyle(gd,{{"marker.cmax":Number(v)}},[0])}}}}}})();</script>'
     html=html.replace('<body>','<body>'+_loading_html('Rendering 3D Lattice...'),1)
-    return html.replace('</body>',PANEL+'</body>',1)
+    return html.replace('</body>',_th.c(PANEL)+'</body>',1)
 
 def bragg_html_with_controls(sim,downsample=2,threshold_frac=1e-4,noise_opts=None,vol=None,frame_label=''):
     import plotly.graph_objects as go
@@ -659,8 +659,8 @@ def bragg_html_with_controls(sim,downsample=2,threshold_frac=1e-4,noise_opts=Non
     vl=np.log10(d3+1.).astype(np.float32);vm=float(vl.max())
     QX,QY,QZ=np.meshgrid(qx,qy,qz,indexing='ij')
     fig=go.Figure()
-    fig.add_trace(go.Volume(x=QX.ravel(),y=QY.ravel(),z=QZ.ravel(),value=vl.ravel(),isomin=vm*.75,isomax=vm,opacity=1,surface_count=21,colorscale=[[0,'#030d1e'],[.12,'#0a2a6e'],[.30,'#1060c8'],[.50,'#30b0e8'],[.65,'#e8d830'],[.80,'#e87010'],[.92,'#d01808'],[1.,'#ffffff']],showscale=True,colorbar=dict(thickness=14,len=.9,title=dict(text='log10(I+1)',side='right'),tickfont=dict(size=10,color='#c0c4cc')),caps=dict(x_show=False,y_show=False,z_show=False)))
-    cfg=sim.config;sz=cfg.particle_size_nm;ax=dict(backgroundcolor='#080a0e',gridcolor='rgba(255,255,255,.09)',showbackground=True,color='#c0c4cc',zeroline=False)
+    fig.add_trace(go.Volume(x=QX.ravel(),y=QY.ravel(),z=QZ.ravel(),value=vl.ravel(),isomin=vm*.75,isomax=vm,opacity=1,surface_count=21,colorscale=[[0,'#030d1e'],[.12,'#0a2a6e'],[.30,'#1060c8'],[.50,'#30b0e8'],[.65,'#e8d830'],[.80,'#e87010'],[.92,'#d01808'],[1.,'#ffffff']],showscale=True,colorbar=dict(thickness=14,len=.9,title=dict(text='log10(I+1)',side='right'),tickfont=dict(size=10,color=_th.c('#c0c4cc'))),caps=dict(x_show=False,y_show=False,z_show=False)))
+    cfg=sim.config;sz=cfg.particle_size_nm;ax=dict(backgroundcolor=_th.c('#080a0e'),gridcolor=_th.c('rgba(255,255,255,.09)'),showbackground=True,color=_th.c('#c0c4cc'),zeroline=False)
     noise_str=""
     if noise_opts:
         parts=[]
@@ -670,7 +670,7 @@ def bragg_html_with_controls(sim,downsample=2,threshold_frac=1e-4,noise_opts=Non
         if noise_opts.get('dead_pixels_frac',0)>0: parts.append("dead")
         if parts: noise_str=" | "+", ".join(parts)
     if frame_label: noise_str+=" | "+frame_label
-    fig.update_layout(template='plotly_dark',paper_bgcolor='#0d0e12',scene=dict(xaxis=dict(**ax,title='qx(1/A)'),yaxis=dict(**ax,title='qy(1/A)'),zaxis=dict(**ax,title='qz(1/A)'),camera=dict(eye=dict(x=1.4,y=1.4,z=.7)),aspectmode='data'),font=dict(family='Consolas,monospace',size=11,color='#c0c4cc'),title=dict(text=f'{cfg.MATERIAL_NAME} {sim.reflection["hkl_str"]} | {sz[0]:.0f}x{sz[1]:.0f}x{sz[2]:.0f}nm{noise_str}',font=dict(size=12),x=.5,xanchor='center'),margin=dict(l=0,r=0,t=40,b=0))
+    fig.update_layout(template=_th.plotly_template(),paper_bgcolor=_th.c('#0d0e12'),scene=dict(xaxis=dict(**ax,title='qx(1/A)'),yaxis=dict(**ax,title='qy(1/A)'),zaxis=dict(**ax,title='qz(1/A)'),camera=dict(eye=dict(x=1.4,y=1.4,z=.7)),aspectmode='data'),font=dict(family='Consolas,monospace',size=11,color=_th.c('#c0c4cc')),title=dict(text=f'{cfg.MATERIAL_NAME} {sim.reflection["hkl_str"]} | {sz[0]:.0f}x{sz[1]:.0f}x{sz[2]:.0f}nm{noise_str}',font=dict(size=12),x=.5,xanchor='center'),margin=dict(l=0,r=0,t=40,b=0))
     # Fringe measurement JS
     measure_js="""<div id="meas" style="position:fixed;top:16px;right:16px;z-index:9999;background:rgba(13,14,18,.93);border:1px solid rgba(255,255,255,.13);border-radius:10px;padding:8px 12px;font-family:Consolas,monospace;font-size:11px;color:#c0c4cc;display:none">
 <div style="color:#4f98a3;font-weight:700;margin-bottom:4px">Measure fringes</div>
@@ -694,4 +694,4 @@ if(mp.length>=2){{var dx=mp[1].x-mp[0].x,dy=mp[1].y-mp[0].y,dz=mp[1].z-mp[0].z,d
 var d_ang=2*Math.PI/dist;document.getElementById("mdist").innerText="dq="+dist.toFixed(4)+" 1/A => d="+d_ang.toFixed(2)+" A ("+( d_ang/10).toFixed(3)+" nm)";
 document.getElementById("mpts").innerText="Pt1-Pt2: dq="+dist.toFixed(4);mp=[]}}}});
 }})();</script>"""
-    return html.replace('</body>',PANEL+'</body>',1)
+    return html.replace('</body>',_th.c(PANEL)+'</body>',1)

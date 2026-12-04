@@ -41,15 +41,55 @@ _MAX_GRID = 256
 _SMOOTH = 1.0   # voxels, for the surface geometry only
 
 
-def _phase_gradient(phase, sup, sigma=0.7, erode=True):
+def _phase_gradient(phase, sup, sigma=0.7, erode=True, spacing=None):
     from scipy.ndimage import gaussian_filter, binary_erosion
     m = np.asarray(sup) > 0.5
     z = np.exp(1j * np.nan_to_num(np.asarray(phase, np.float64))) * m
     if sigma: z = gaussian_filter(z.real, sigma) + 1j * gaussian_filter(z.imag, sigma)
-    d = [np.angle(np.roll(z, -1, a) * np.conj(np.roll(z, 1, a))) / 2 for a in range(z.ndim)]
+    h = np.ones(z.ndim) if spacing is None else np.asarray(spacing, float)
+    d = [np.angle(np.roll(z, -1, a) * np.conj(np.roll(z, 1, a))) / (2 * h[a]) for a in range(z.ndim)]
     g = np.sqrt(sum(x * x for x in d))
     if erode and m.sum() > 3 ** z.ndim: m = binary_erosion(m, iterations=1)
     return g * m
+
+
+def _spacing(r):
+    vn = r.get('voxel_size_nm')
+    if vn is None or np.asarray(vn).size < 1: return None
+    vn = np.asarray(vn, float).ravel()
+    return np.repeat(vn[:1], 3) if vn.size == 1 else vn[:3]
+
+
+def _third_field(r, amp, phase, sup):
+    # signed strain along G in % when G and the voxel size are known, else |grad phi|
+    sp = _spacing(r); G = r.get('G_vector')
+    if sp is not None and G is not None:
+        import cdi_st.strain as _st
+        e, _ = _st.strain_along_G(np.asarray(amp) * np.exp(1j * np.asarray(phase)), sup, sp * 10.0, G)
+        return 100.0 * e, '\u03b5 along G [%]', True
+    g = _phase_gradient(phase, sup, sigma=0, erode=True, spacing=sp)
+    return g, f"|\u2207\u03c6| [rad/{'nm' if sp is not None else 'voxel'}]", False
+
+
+def _sync_channels(path, spin):
+    try:
+        from cdi_st.nn_autophase_infer import checkpoint_channels
+        bc = checkpoint_channels(path)
+        if bc: spin.setValue(int(bc))
+    except Exception:
+        pass
+
+
+def _version():
+    try:
+        import cdi_st
+        return getattr(cdi_st, '__version__', '?')
+    except Exception:
+        return '?'
+
+
+def _save_fig(fig, path, dpi=200):
+    fig.savefig(path, dpi=dpi, bbox_inches='tight', facecolor=fig.get_facecolor())
 
 
 def _extend(v, m):
@@ -234,6 +274,12 @@ class TrainingWorker(QThread):
             self.log.emit(f"Train: {n_train}  Val: {n_val}  Batch: {p['batch_size']}")
 
             # --- Step 3: Build model ---
+            if p.get('resume') and os.path.exists(p['resume']):
+                from cdi_st.nn_autophase_infer import checkpoint_channels
+                bc = checkpoint_channels(p['resume'])
+                if bc and bc != p['base_channels']:
+                    self.log.emit(f"Checkpoint was trained with base_channels={bc}: using it")
+                    p['base_channels'] = bc
             model = AutoPhaseNet3D(base_channels=p['base_channels'],
                                     enforce_oversampling=p['enforce_oversampling']).to(device)
             physics = PhysicsForwardModel(threshold=p['threshold']).to(device)
@@ -407,7 +453,7 @@ class SupervisedTrainingWorker(QThread):
             import torch.optim as optim
             from torch.amp import GradScaler, autocast
             from torch.utils.data import DataLoader, random_split
-            from cdi_st.nn_phase_model import CDI_NN, BCDIPhaseLoss, count_parameters
+            from cdi_st.nn_phase_model import CDI_NN, BCDIPhaseLoss, count_parameters, load_weights
             from cdi_st.nn_dataset import BCDIDataset
 
             p = self.p
@@ -459,11 +505,17 @@ class SupervisedTrainingWorker(QThread):
             self.log.emit(f"Train: {n_train}  Val: {n_val}  Batch: {p['batch_size']}")
 
 
-            model = CDI_NN(in_channels=1, base_channels=p['base_channels']).to(device)
+            if p.get('resume') and os.path.exists(p['resume']):
+                from cdi_st.nn_autophase_infer import checkpoint_channels
+                bc = checkpoint_channels(p['resume'])
+                if bc and bc != p['base_channels']:
+                    self.log.emit(f"Checkpoint was trained with base_channels={bc}: using it")
+                    p['base_channels'] = bc
+            model = CDI_NN(in_channels=1, out_channels=2, base_channels=p['base_channels']).to(device)
             loss_fn = BCDIPhaseLoss(
                 alpha=p.get('alpha_amp', p.get('alpha', 1.0)),
-                beta=p.get('beta_phase', p.get('beta', 1.0)),
-                gamma=p.get('gamma_diff', p.get('gamma', 0.5)),
+                beta=p.get('beta_phase', p.get('beta', 0.5)),
+                gamma=p.get('gamma_diff', p.get('gamma', 0.1)),
             )
             n_params = count_parameters(model)
             self.log.emit(f"CDI_NN: {n_params:,} parameters, base_ch={p['base_channels']}")
@@ -477,10 +529,13 @@ class SupervisedTrainingWorker(QThread):
             best_val = float('inf')
             if p.get('resume') and os.path.exists(p['resume']):
                 ckpt = torch.load(p['resume'], map_location='cpu', weights_only=False)
-                model.load_state_dict(ckpt['model_state_dict'])
                 start_epoch = ckpt.get('epoch', 0)
-                best_val = ckpt.get('val_loss', float('inf'))
-                self.log.emit(f"Resumed from epoch {start_epoch}")
+                if load_weights(model, ckpt['model_state_dict']):
+                    best_val = ckpt.get('val_loss', float('inf'))
+                    self.log.emit(f"Resumed from epoch {start_epoch}")
+                else:
+                    self.log.emit(f"Resumed from epoch {start_epoch}: phase-only checkpoint, "
+                                  "the density head starts untrained")
 
             out_dir = Path(p['output_dir'])
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -512,17 +567,13 @@ class SupervisedTrainingWorker(QThread):
                     inp = batch['input'].to(device)
                     phase_true = batch['phase_true'].to(device)
                     support = batch['support'].to(device)
-                    diff_amp = batch['amplitude'].to(device)
+                    diff_amp = batch['diff_amp'].to(device)
+                    density = batch['density'].to(device)
 
                     optimizer.zero_grad(set_to_none=True)
                     with autocast('cuda', enabled=(device.type == 'cuda')):
-                        phase_pred = model(inp)
-                        losses = loss_fn(
-                            phase_pred=phase_pred,
-                            phase_true=phase_true,
-                            support=support,
-                            amplitude=diff_amp,
-                        )
+                        pred = model(inp)
+                    losses = loss_fn(pred, phase_true, support, diff_amp, density_true=density)
                     scaler.scale(losses['total']).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -550,21 +601,19 @@ class SupervisedTrainingWorker(QThread):
                 # Validate
                 model.eval()
                 val_total = 0; val_n = 0
+                vt = {'density': 0.0, 'phase': 0.0, 'fourier': 0.0}
                 with torch.no_grad():
                     for batch in val_loader:
                         inp = batch['input'].to(device)
                         phase_true = batch['phase_true'].to(device)
                         support = batch['support'].to(device)
-                        diff_amp = batch['amplitude'].to(device)
+                        diff_amp = batch['diff_amp'].to(device)
+                        density = batch['density'].to(device)
                         with autocast('cuda', enabled=(device.type == 'cuda')):
-                            phase_pred = model(inp)
-                            losses = loss_fn(
-                                phase_pred=phase_pred,
-                                phase_true=phase_true,
-                                support=support,
-                                amplitude=diff_amp,
-                            )
+                            pred = model(inp)
+                        losses = loss_fn(pred, phase_true, support, diff_amp, density_true=density)
                         val_total += losses['total'].item()
+                        for k in vt: vt[k] += losses[k].item()
                         val_n += 1
                         iter_count += 1
 
@@ -577,6 +626,8 @@ class SupervisedTrainingWorker(QThread):
                 self.log.emit(
                     f"Epoch {epoch+1}/{p['epochs']}  "
                     f"train={train_loss:.5f}  val={val_loss:.5f}  "
+                    f"(density {vt['density'] / max(val_n, 1):.4f}, phase {vt['phase'] / max(val_n, 1):.4f}, "
+                    f"Fourier {vt['fourier'] / max(val_n, 1):.4f})  "
                     f"lr={lr_now:.1e}  ({elapsed:.1f}s)"
                 )
                 self.epoch_done.emit(epoch + 1, train_loss, val_loss)
@@ -585,6 +636,7 @@ class SupervisedTrainingWorker(QThread):
                 if val_loss < best_val:
                     best_val = val_loss
                     torch.save({
+                        'out_channels': 2,
                         'epoch': epoch + 1,
                         'model_state_dict': model.state_dict(),
                         'optimizer_state_dict': optimizer.state_dict(),
@@ -607,6 +659,41 @@ class SupervisedTrainingWorker(QThread):
         except Exception as e:
             import traceback
             self.failed.emit(f"{e}\n{traceback.format_exc()}")
+
+
+def _crop_pad(a, shape):
+    a = np.asarray(a); out = np.zeros(shape, a.dtype)
+    src, dst = [], []
+    for n, m in zip(a.shape, shape):
+        k = min(n, m); s0 = (n - k) // 2; d0 = (m - k) // 2
+        src.append(slice(s0, s0 + k)); dst.append(slice(d0, d0 + k))
+    out[tuple(dst)] = a[tuple(src)]
+    return out
+
+
+def _read_geometry(path):
+    # sampling geometry stored with the input: A (nm per index, sheared basis) for
+    # experimental data, G (1/A) in the frame of the array axes
+    out = {}
+    try:
+        if not str(path).lower().endswith('.npz'): return out
+        d = np.load(path, allow_pickle=False)
+        if 'A_nm' in d: out['A_nm'] = np.asarray(d['A_nm'], float)
+        for k in ('q_bragg_inv_A', 'G_vector'):
+            if k in d:
+                out['G'] = np.asarray(d[k], float).ravel()[:3]; break
+        if 'G' not in out and 'hkl' in d and 'material' in d:
+            from cdi_st.bcdi_core import BCDIConfig, MATERIAL_PRESETS
+            from cdi_st.defects import g_vector
+            m = str(d['material'])
+            if m in MATERIAL_PRESETS:
+                c = BCDIConfig(m)
+                if all(abs(float(d[k]) - v) < 1e-6 for k, v in
+                       (('lattice_a', c.LATTICE_A), ('lattice_b', c.LATTICE_B), ('lattice_c', c.LATTICE_C)) if k in d):
+                    out['G'] = g_vector(c, np.asarray(d['hkl']).ravel()[:3])
+    except Exception:
+        pass
+    return out
 
 
 class ReconstructionWorker(QThread):
@@ -666,6 +753,7 @@ class ReconstructionWorker(QThread):
                 self.log.emit(f"Input voxel pitch: {np.asarray(voxel_nm).mean():.3f} nm/voxel")
 
 
+            geom = _read_geometry(p['input_path'])
             if model_grid and N_in != model_grid:
                 self.log.emit(
                     f"Input volume is {N_in}\u00b3, model expects {model_grid}\u00b3, "
@@ -673,14 +761,14 @@ class ReconstructionWorker(QThread):
                 )
                 from scipy.ndimage import zoom
                 factor = model_grid / N_in
-                diffraction = zoom(diffraction, factor, order=1)
-                if voxel_nm is not None:
-                    voxel_nm = np.asarray(voxel_nm) / factor
+                # same q range on N*factor points: the voxel 2pi/(N dq) is unchanged, the
+                # field of view and oversampling scale by factor, so truth is cropped, not zoomed
+                diffraction = zoom(diffraction, factor, order=1, grid_mode=True, mode='grid-constant')
                 if truth is not None:
-                    truth['phase_true'] = zoom(truth['phase_true'], factor, order=1)
-                    truth['support'] = (zoom(truth['support'].astype(np.float32),
-                                              factor, order=1) > 0.5).astype(np.float32)
-                self.log.emit(f"Resampled volume: {diffraction.shape}")
+                    truth['phase_true'] = _crop_pad(truth['phase_true'], diffraction.shape)
+                    truth['support'] = _crop_pad(truth['support'].astype(np.float32), diffraction.shape)
+                self.log.emit(f"Resampled volume: {diffraction.shape} (voxel size unchanged, "
+                              f"oversampling x{factor:.2f})")
             else:
                 self.log.emit(f"Volume: {diffraction.shape}  max={diffraction.max():.2e}")
 
@@ -758,6 +846,18 @@ class ReconstructionWorker(QThread):
             if truth is not None:
                 out['phase_true'] = truth['phase_true']
                 out['support_true'] = truth['support']
+            if geom.get('G') is not None:
+                out['G_vector'] = geom['G']
+            if geom.get('A_nm') is not None:
+                import cdi_st.ortho as _ort
+                A = np.asarray(geom['A_nm'], float)
+                o, so, h, _ = _ort.orthogonalise_object(out['object_3d'], A, support=out['support'])
+                o = o * so
+                out.update(object_3d=o, amplitude=np.abs(o).astype(np.float32),
+                           phase=(np.angle(o) * so).astype(np.float32), support=so.astype(np.float32),
+                           voxel_size_nm=np.full(3, h, np.float32), A_nm=A, orthogonalised=True)
+                self.log.emit(f"Sheared detector-frame object resampled onto an orthogonal "
+                              f"{o.shape[0]}\u00b3 grid, {h:.2f} nm voxels")
 
             self.log.emit(f"Done in {result.elapsed_seconds:.2f}s  {_rtext(out)}")
             self.log.emit(f"Featureless sphere (no phase retrieval) on the same data: R = {fq['R_sphere']:.4f}")
@@ -1494,6 +1594,7 @@ class T4(QWidget):
         f, _ = QFileDialog.getOpenFileName(self, "Select checkpoint", "", "PyTorch (*.pt)")
         if f:
             self.resume_path.setText(f)
+            _sync_channels(f, self.channels_spin)
 
     def _browse_out(self):
         d = QFileDialog.getExistingDirectory(self, "Select output directory")
@@ -1723,8 +1824,8 @@ class T4_Sup(QWidget):
 
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 64)
-        self.batch_spin.setValue(8)
-        self.batch_spin.setToolTip("Batch size. 8 fits ~8GB GPU at 64\u00b3.")
+        self.batch_spin.setValue(4)
+        self.batch_spin.setToolTip("Batch size. 4 fits ~8GB GPU at 64\u00b3.")
         hf.addRow("Batch size:", self.batch_spin)
 
         self.lr_spin = _dbl(1e-6, 0.1, 1e-3, 6)
@@ -1763,24 +1864,24 @@ class T4_Sup(QWidget):
 
         self.alpha_spin = _dbl(0, 10, 1.0, 3)
         self.alpha_spin.setToolTip(
-            "Weight for amplitude/support match.\n"
-            "Higher = stronger emphasis on getting the support shape right."
+            "Weight of the density term |\u03c1\u0302 - \u03c1|\u00b2 / |\u03c1|\u00b2.\n"
+            "Teaches the network the shape of the crystal."
         )
-        wf.addRow("\u03b1 amplitude:", self.alpha_spin)
+        wf.addRow("\u03b1 density:", self.alpha_spin)
 
-        self.beta_spin = _dbl(0, 10, 1.0, 3)
+        self.beta_spin = _dbl(0, 10, 0.5, 3)
         self.beta_spin.setToolTip(
-            "Weight for phase prediction inside support.\n"
-            "Higher = stronger emphasis on phase accuracy."
+            "Weight of the phase term inside the support: wrapped difference,\n"
+            "blind to a constant offset and to the twin solution."
         )
         wf.addRow("\u03b2 phase:", self.beta_spin)
 
-        self.gamma_spin = _dbl(0, 10, 0.5, 3)
+        self.gamma_spin = _dbl(0, 10, 0.1, 3)
         self.gamma_spin.setToolTip(
-            "Weight for diffraction-magnitude consistency.\n"
-            "Connects the supervised model to the physics constraint."
+            "Weight of the Fourier term: |F[\u03c1\u0302 e^{i\u03c6\u0302}]| against the measured\n"
+            "linear amplitude, both normalised. Ties the prediction to the data."
         )
-        wf.addRow("\u03b3 diffraction:", self.gamma_spin)
+        wf.addRow("\u03b3 Fourier:", self.gamma_spin)
 
         ll.addWidget(wg)
 
@@ -1869,6 +1970,7 @@ class T4_Sup(QWidget):
         f, _ = QFileDialog.getOpenFileName(self, "Select checkpoint", "", "PyTorch (*.pt)")
         if f:
             self.resume_path.setText(f)
+            _sync_channels(f, self.channels_spin)
 
     def _browse_out(self):
         d = QFileDialog.getExistingDirectory(self, "Select output directory")
@@ -2167,7 +2269,8 @@ class T5(QWidget):
 
         self.status_lbl = QLabel("")
         self.status_lbl.setStyleSheet("color:#8b949e;font-size:9pt")
-        root.addWidget(self.status_lbl)
+        sr = QHBoxLayout(); sr.addWidget(self.status_lbl, 1)
+        root.addLayout(sr)
 
         # ── 4 figure sub-tabs (each gets full space) ─────────────────────
         self.fig_tabs = QTabWidget()
@@ -2759,6 +2862,31 @@ class T5(QWidget):
         det_combo.addItems(["maxipix (516×516)", "eiger2M (1062×1028)", "auto"])
         form.addRow("Detector:", det_combo)
 
+        # Geometry: these set the voxel size and the orientation of q
+        def _dsb(lo, hi, v, dec, suf="", special=None):
+            w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(dec); w.setValue(v)
+            if suf: w.setSuffix(suf)
+            if special: w.setSpecialValueText(special)
+            return w
+        en_spin = _dsb(0, 40, 0, 4, " keV", "from SPEC header (nrj)")
+        en_spin.setToolTip("Beam energy. Left at the minimum, it is read from the SPEC header motor 'nrj'\n"
+                           "(keV, ID01); if absent, 13 keV is used with a warning.")
+        form.addRow("Energy:", en_spin)
+        cch_w = QWidget(); cch_l = QHBoxLayout(cch_w); cch_l.setContentsMargins(0, 0, 0, 0)
+        cch1_spin = _dsb(-5000, 5000, 207.11, 2); cch2_spin = _dsb(-5000, 5000, 167.86, 2)
+        cch_l.addWidget(cch1_spin); cch_l.addWidget(cch2_spin)
+        cch_w.setToolTip("Pixel (row, column) hit by the direct beam with all detector angles at zero,\n"
+                         "from the detector calibration (det_calib). 207.11, 167.86 are from one old experiment.")
+        form.addRow("Direct beam pixel:", cch_w)
+        dist_spin = _dsb(0, 20, 0, 4, " m", "use channels per degree")
+        dist_spin.setToolTip("Sample-detector distance. Left at the minimum, channels per degree is used.")
+        form.addRow("Detector distance:", dist_spin)
+        pix_spin = _dsb(1, 500, 55, 1, " \u00b5m")
+        form.addRow("Pixel size:", pix_spin)
+        cpd_spin = _dsb(1, 100000, 406.3, 2)
+        cpd_spin.setToolTip("Channels per degree, used when the distance is not given.\n406.3 is from one old ID01 experiment.")
+        form.addRow("Channels per degree:", cpd_spin)
+
         # Target size
         size_spin = QSpinBox()
         size_spin.setRange(16, 256)
@@ -2871,6 +2999,7 @@ class T5(QWidget):
             n_total = len(scan_numbers)
             n_ok = 0
             failures = []
+            failures_warn = []
             last_result_path = None
 
             for i, (sn, tgt) in enumerate(zip(scan_numbers, out_targets), start=1):
@@ -2886,9 +3015,20 @@ class T5(QWidget):
                         npz_path=tgt,
                         target_size=size_spin.value(),
                         edf_template_name=tpl_le.text().strip(),
+                        detector_shape=det_shape,
+                        detector=det_str,
+                        energy_keV=en_spin.value() or None,
+                        # defaults left untouched go in as None, so the loader warns about them
+                        cch=None if (cch1_spin.value(), cch2_spin.value()) == (207.11, 167.86)
+                        else (cch1_spin.value(), cch2_spin.value()),
+                        detector_distance_m=dist_spin.value() or None,
+                        pixel_um=pix_spin.value(),
+                        chpdeg=None if abs(cpd_spin.value() - 406.3) < 1e-9 else cpd_spin.value(),
                     )
                     n_ok += 1
                     last_result_path = tgt
+                    for w in result.get('warnings', []):
+                        failures_warn.append(f"scan {sn}: {w}")
                 except Exception as e:
                     import traceback
                     print(f"[scan {sn}] failed: {e}")
@@ -2928,6 +3068,9 @@ class T5(QWidget):
                     f"<span style='font-size:9pt'>First error: {first_err[:200]}</span>"
                 )
 
+            if failures_warn:
+                status.setText(status.text() + "<br><span style='color:#bf8700;font-size:9pt'>"
+                               + "<br>".join(failures_warn[:6]) + "</span>")
             cancel_btn.setText("Close")
             convert_btn.setEnabled(True)
 
@@ -2938,6 +3081,7 @@ class T5(QWidget):
         f, _ = QFileDialog.getOpenFileName(self, "Select AutoPhaseNet model", "", "PyTorch (*.pt)")
         if f:
             self.model_path.setText(f)
+            _sync_channels(f, self.ch_spin)
 
     def _browse_model2(self):
         f, _ = QFileDialog.getOpenFileName(self, "Select supervised model", "", "PyTorch (*.pt)")
@@ -3021,7 +3165,7 @@ class T5(QWidget):
             "PNG (*.png);;SVG (*.svg);;PDF (*.pdf)"
         )
         if path:
-            fig.savefig(path, dpi=200, bbox_inches='tight', facecolor='#0d1117')
+            _save_fig(fig, path)
             self.status_lbl.setText(f"Exported: {path}")
 
     def _draw_all(self, r):
@@ -3065,6 +3209,7 @@ class T5(QWidget):
         w = amp * sup_mask
         if not (np.nan_to_num(w) > 0).any(): w = amp
         cx, cy, cz = _com(w)
+        f3, f3_lab, f3_signed = _third_field(r, amp, phase, sup_mask)
 
         with matplotlib.rc_context(MPL_DARK):
             fig = self.figs[1]
@@ -3128,16 +3273,19 @@ class T5(QWidget):
                     cb.set_ticklabels(['-π', '0', 'π'])
                     cax[1].tick_params(labelsize=7, colors='#8b949e')
 
-            # Row 2: strain magnitude (gradient of phase inside support)
+            # Row 2: signed strain along G when G and the voxel size are known, else |grad phi|;
+            # both from the 3D field, so the out-of-plane derivative is included
+            v3 = f3[sup_mask]
+            m3 = float(np.percentile(np.abs(v3[v3 != 0]), 99)) if (v3 != 0).sum() > 10 else 1.0
             for col, (name, getter) in enumerate(slicers):
                 ax = axes[2, col]
                 ax.set_facecolor('#000005')
-                sup_sl = getter(support) > 0.5
-                strain_mag = _phase_gradient(getter(phase), sup_sl, sigma=0, erode=False)
-                vmax_s = np.percentile(strain_mag[sup_sl], 95) if sup_sl.sum() > 10 else 1
-                im = ax.imshow(strain_mag, cmap='inferno', origin='lower', aspect='equal',
-                               vmin=0, vmax=max(vmax_s, 1e-6))
-                ax.set_title(f'|∇φ| {name}', fontsize=9, color='#e6edf3')
+                sl = getter(f3)
+                if f3_signed:
+                    im = ax.imshow(sl, cmap='coolwarm', origin='lower', aspect='equal', vmin=-m3, vmax=m3)
+                else:
+                    im = ax.imshow(sl, cmap='inferno', origin='lower', aspect='equal', vmin=0, vmax=max(m3, 1e-6))
+                ax.set_title(f'{f3_lab} {name}', fontsize=9, color='#e6edf3')
                 ax.tick_params(labelsize=6)
                 if col == 2:
                     fig.colorbar(im, cax=cax[2])
@@ -3357,12 +3505,14 @@ class T6(QWidget):
         mg = QGroupBox("Display mode (what to color)")
         mv = QVBoxLayout(mg)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["Electron density |ρ|", "Phase φ", "Strain |∇φ|"])
+        self.mode_combo.addItems(["Electron density |ρ|", "Phase φ", "Phase gradient |∇φ|", "Strain ε along G"])
         self.mode_combo.setToolTip(
             "What scalar field to display:\n"
             "• Electron density: |ρ(r)| (the reconstructed object shape)\n"
-            "• Phase: φ(r) (related to lattice displacement)\n"
-            "• Strain: |∇φ| (gradient of phase, highlights defects)"
+            "• Phase: φ(r) = -G·u(r) (numpy FFT convention)\n"
+            "• Phase gradient: |∇φ| in rad/nm, highlights defects\n"
+            "• Strain: ε = ∂u_G/∂s along G, signed, in %. Needs G and the voxel size\n"
+            "  (simulations and converted ID01 scans carry both)"
         )
         mv.addWidget(self.mode_combo)
         cv.addWidget(mg)
@@ -3412,7 +3562,14 @@ class T6(QWidget):
         )
         self.vti_btn.clicked.connect(self._export_vti)
         vv.addWidget(self.vti_btn)
-        info = QLabel("VTI files contain |ρ|, φ, and strain as scalar fields\nwith proper voxel-pitch metadata in nm.")
+        self.cxi_btn = QPushButton("Export CXI file…")
+        self.cxi_btn.setStyleSheet("background:#bf8700;padding:6px 10px;min-height:26px;font-size:9pt")
+        self.cxi_btn.setEnabled(False)
+        self.cxi_btn.setToolTip("Save the complex object, its support, voxel size and basis in the\n"
+                                "CXI layout read by PyNX and cdiutils (entry_1/image_1/data).")
+        self.cxi_btn.clicked.connect(self._export_cxi)
+        vv.addWidget(self.cxi_btn)
+        info = QLabel("VTI files contain |ρ|, φ, |∇φ| and, when G is known, the signed strain\nalong G, with the voxel pitch in nm.")
         info.setStyleSheet("color:#6e7681;font-size:8pt;font-style:italic")
         info.setWordWrap(True)
         vv.addWidget(info)
@@ -3798,7 +3955,10 @@ class T6(QWidget):
             self.vmax_spin.setValue(3.1416)
         else:                            # Density or strain: the current automatic range
             if self._result is not None:
-                vmin, vmax = self._auto_limits(self._native(), idx, self.thresh_slider.value() / 100.0)
+                try:
+                    vmin, vmax = self._auto_limits(self._native(), idx, self.thresh_slider.value() / 100.0)
+                except DataQualityError:
+                    return
                 self.vmin_spin.setValue(vmin)
                 self.vmax_spin.setValue(vmax)
             else:
@@ -3833,6 +3993,7 @@ class T6(QWidget):
         self.view_btn.setEnabled(True)
         self.update_btn.setEnabled(True)
         self.vti_btn.setEnabled(True)
+        self.cxi_btn.setEnabled(True)
         self._show_message(
             "✓ Reconstruction loaded\n\n"
             "Click 'View Reconstruction'\nto render the 3D object.",
@@ -3890,8 +4051,11 @@ class T6(QWidget):
         if not len(vals): return 0.0, 1.0
         if mode_idx == 2:
             nz = vals[vals > 1e-9]
-            return ((float(np.percentile(nz, 50)), float(np.percentile(nz, 99))) if len(nz) > 10
-                    else (0.0, max(float(vals.max()), 1e-6)))
+            return 0.0, (float(np.percentile(nz, 99)) if len(nz) > 10 else max(float(vals.max()), 1e-6))
+        if mode_idx == 3:
+            nz = np.abs(vals[vals != 0])
+            m = float(np.percentile(nz, 99)) if len(nz) > 10 else max(float(np.abs(vals).max()), 1e-6)
+            return -m, m
         vmin, vmax = float(np.percentile(vals, 5)), float(np.percentile(vals, 95))
         return (vmin, vmin + 1.0) if abs(vmax - vmin) < 1e-12 else (vmin, vmax)
 
@@ -3907,16 +4071,28 @@ class T6(QWidget):
         else:
             ph = np.nan_to_num(np.asarray(r['phase'], np.float64))
             if sup.any(): ph = np.angle(np.exp(1j * (ph - np.angle(np.mean(np.exp(1j * ph[sup]))))))
-            if mi == 1:
-                sc = ph * sup; ss = _extend(ph, sup); lab = "\u03c6(r) phase [rad]"
-            else:
-                sc = _phase_gradient(ph, sup); lab = "|\u2207\u03c6(r)| (strain magnitude)"
-                ss = _extend(sc, binary_erosion(sup, iterations=1) if sup.sum() > 27 else sup)
         vn = r.get('voxel_size_nm', None)
         if vn is not None and np.asarray(vn).size >= 1:
             vn = np.asarray(vn, float).ravel(); sp = np.repeat(vn[:1], 3) if vn.size == 1 else vn[:3]; units = "nm"
         else:
             sp = np.ones(3); units = "voxels"
+        if mi > 0:
+            if mi == 1:
+                sc = ph * sup; ss = _extend(ph, sup); lab = "\u03c6(r) phase [rad]"
+            elif mi == 2:
+                sc = _phase_gradient(ph, sup, spacing=sp); lab = f"|\u2207\u03c6(r)| [rad/{'nm' if units == 'nm' else 'voxel'}]"
+                ss = _extend(sc, binary_erosion(sup, iterations=1) if sup.sum() > 27 else sup)
+            else:
+                G = r.get('G_vector')
+                if G is None or units != 'nm':
+                    raise DataQualityError("Signed strain needs the reflection's G vector and the voxel size.\n"
+                                           "Simulated data and converted ID01 scans carry both; this input does not.\n"
+                                           "Use the phase gradient |\u2207\u03c6| instead.")
+                import cdi_st.strain as _st
+                obj = np.abs(np.asarray(r['object_3d'])) * np.exp(1j * ph)
+                e, ok = _st.strain_along_G(obj, sup, sp * 10.0, G)
+                sc = 100.0 * e; lab = "strain \u03b5 along G [%]"
+                ss = _extend(sc, ok if ok.any() else sup)
         a_s = gaussian_filter(amp, _SMOOTH)
         if len(self._fc) > 6: self._fc.clear()
         self._fc[key] = v = dict(key=key, amp=amp, sc=sc, ss=ss, a_s=a_s, lab=lab, sp=np.asarray(sp, float),
@@ -4098,7 +4274,24 @@ class T6(QWidget):
             self, "Export 3D view", "bcdi_3d_view.png", "PNG (*.png)"
         )
         if path:
-            self.fig3d.savefig(path, dpi=200, bbox_inches='tight', facecolor='#0a0d12')
+            _save_fig(self.fig3d, path)
+
+    def _export_cxi(self):
+        if self._result is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export CXI", "bcdi_reconstruction.cxi", "CXI (*.cxi)")
+        if not path:
+            return
+        try:
+            import cdi_st.cxi as _cx
+            r = self._result
+            sp = _spacing(r)
+            _cx.write_cxi(path, r['object_3d'], r['support'], voxel_size_nm=sp,
+                          basis_nm=None if r.get('orthogonalised') else r.get('A_nm'),
+                          G=r.get('G_vector'), program=f"CDI-ST {_version()}")
+            QMessageBox.information(self, "Export complete", f"Saved {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export failed", f"Could not write CXI file:\n\n{e}")
 
     def _export_vti(self):
         """Export reconstruction as ParaView-compatible .vti file."""
@@ -4135,7 +4328,8 @@ class T6(QWidget):
                 f"  • <tt>amplitude</tt>: |ρ(r)|, GUI threshold applied<br>"
                 f"  • <tt>amplitude_full</tt>: |ρ(r)|, no threshold<br>"
                 f"  • <tt>phase</tt>: φ(r), NaN outside support<br>"
-                f"  • <tt>strain</tt>: |∇φ(r)|, NaN outside support<br>"
+                f"  • <tt>grad_phase_rad_per_nm</tt>: |∇φ(r)|, NaN outside support<br>"
+                f"  • <tt>strain_along_G</tt>: signed ε along G (dimensionless), when G and the voxel size are known<br>"
                 f"  • <tt>support</tt>: binary mask (0 or 1)<br><br>"
                 f"Free download: https://www.paraview.org",
             )
@@ -4174,17 +4368,18 @@ class T6(QWidget):
         phase_export = phase_centered.copy()
         phase_export[~sup_mask] = np.nan
 
-        # Strain (smoothed + edge-eroded for cleaner visualization)
-        strain = _phase_gradient(phase_centered, sup_mask, erode=False).astype(np.float32)
-        try:
-            from scipy.ndimage import binary_erosion
-            sm = binary_erosion(sup_mask, iterations=1)
-            # NaN outside the eroded support
-            strain_export = strain.copy()
-            strain_export[~sm] = np.nan
-        except ImportError:
-            strain_export = strain.copy()
-            strain_export[~sup_mask] = np.nan
+        # |grad phi| (lightly smoothed, edge-eroded) in rad/nm when the voxel size is known
+        sp_ = _spacing(r)
+        grad = _phase_gradient(phase_centered, sup_mask, erode=False, spacing=sp_).astype(np.float32)
+        from scipy.ndimage import binary_erosion
+        sm = binary_erosion(sup_mask, iterations=1)
+        grad_export = grad.copy()
+        grad_export[~sm] = np.nan
+        eps_export = None
+        if sp_ is not None and r.get('G_vector') is not None:
+            import cdi_st.strain as _st
+            e, ok = _st.strain_along_G(amp_raw * np.exp(1j * phase_centered), sup_mask, sp_ * 10.0, r['G_vector'])
+            eps_export = e.astype(np.float32); eps_export[~ok] = np.nan
 
         # Voxel spacing
         voxel_nm = r.get('voxel_size_nm', None)
@@ -4206,9 +4401,11 @@ class T6(QWidget):
             ('amplitude',      amp_thresholded),
             ('amplitude_full', amp_raw),
             ('phase',          phase_export),
-            ('strain',         strain_export),
+            (f"grad_phase_rad_per_{'nm' if sp_ is not None else 'voxel'}", grad_export),
             ('support',        sup),
         ]
+        if eps_export is not None:
+            arrays_to_write.append(('strain_along_G', eps_export))
 
         # Try VTK Python first (most reliable), fall back to manual XML
         try:

@@ -290,9 +290,12 @@ class HybridPhaseRetriever:
 
     def _load_model(self, path: str, base_channels: int):
         """Load trained U-Net from checkpoint."""
-        self.model = CDI_NN(in_channels=1, base_channels=base_channels)
         ckpt = torch.load(path, map_location='cpu', weights_only=False)
-        self.model.load_state_dict(ckpt['model_state_dict'])
+        from .nn_phase_model import output_channels
+        sd = ckpt['model_state_dict']
+        bc = ckpt.get('base_channels') or int(sd['enc1.conv.0.weight'].shape[0])
+        self.model = CDI_NN(in_channels=1, out_channels=output_channels(sd), base_channels=bc)
+        self.model.load_state_dict(sd)
         self.model.to(self.device)
         self.model.eval()
         print(f"Loaded model from {path} (device={self.device})")

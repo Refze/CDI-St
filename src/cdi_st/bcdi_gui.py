@@ -8,8 +8,8 @@ if not __package__ and os.path.basename(os.path.dirname(os.path.abspath(__file__
     sys.path.insert(0,os.path.dirname(_here));__package__='cdi_st'
 import numpy as np
 from collections import Counter
-from PyQt6.QtCore import Qt,QThread,pyqtSignal,QUrl,QSize,QTimer,QRect,QObject,QEvent
-from PyQt6.QtGui import QPalette,QColor,QFont,QPixmap,QPainter,QBrush,QPen
+from PyQt6.QtCore import Qt,QThread,pyqtSignal,QUrl,QSize,QTimer,QRect,QRectF,QObject,QEvent,QSettings
+from PyQt6.QtGui import QColor,QFont,QPixmap,QPainter,QBrush,QPen,QPainterPath
 from PyQt6.QtWidgets import (QApplication,QMainWindow,QWidget,QTabWidget,QVBoxLayout,QHBoxLayout,
     QFormLayout,QGridLayout,QGroupBox,QLabel,QPushButton,QComboBox,QSpinBox,QDoubleSpinBox,
     QLineEdit,QTableWidget,QTableWidgetItem,QHeaderView,QProgressBar,QMessageBox,QStatusBar,
@@ -27,13 +27,13 @@ if __package__:                      # installed as cdi_st
     BCDISimulator,DislocationConfig,DislocationLoopConfig,lattice_html_with_controls,bragg_html_with_controls,
     add_experimental_noise,export_measurement,load_cif_as_preset,find_preset,default_shape_for_material,
     compatible_shapes,cells_for_size_nm,to_frame,offset_report)
-    from . import facets
+    from . import facets, theme as _th
 else:                                # run from a plain folder
     from bcdi_core import (MATERIAL_PRESETS,DETECTOR_PRESETS,BCDIConfig,CrystalBuilder,ReflectionCalculator,
     BCDISimulator,DislocationConfig,DislocationLoopConfig,lattice_html_with_controls,bragg_html_with_controls,
     add_experimental_noise,export_measurement,load_cif_as_preset,find_preset,default_shape_for_material,
     compatible_shapes,cells_for_size_nm,to_frame,offset_report)
-    import facets
+    import facets, theme as _th
 try:
     if __package__: from .nn_gui_tabs import T_Gen,T4,T4_Sup,T5,T6
     else: from nn_gui_tabs import T_Gen,T4,T4_Sup,T5,T6
@@ -51,7 +51,7 @@ QStatusBar{background:#161b22;color:#8b949e;border-top:1px solid #30363d}
 QTableWidget{background:#0d1117;gridline-color:#30363d;border:1px solid #30363d;selection-background-color:#1f6feb;alternate-background-color:#161b22}QHeaderView::section{background:#161b22;color:#4f98a3;padding:5px;border:none;border-right:1px solid #30363d;border-bottom:1px solid #30363d;font-weight:700}
 QPlainTextEdit{font-family:'Consolas',monospace;font-size:9pt;color:#c0c4cc;background:#010409}QCheckBox{color:#e6edf3;spacing:6px}QScrollArea{border:none;background:transparent}"""
 MPL_DARK={'figure.facecolor':'#0d1117','axes.facecolor':'#000005','axes.edgecolor':'#30363d','axes.labelcolor':'#e6edf3','axes.titlecolor':'#e6edf3','xtick.color':'#8b949e','ytick.color':'#8b949e','text.color':'#e6edf3','font.size':9}
-def _ph(m): return f'<html><head><style>html,body{{height:100%;margin:0;background:#0a0d12;color:#8b949e}}.w{{height:100%;display:flex;align-items:center;justify-content:center}}.i{{padding:24px;border:1px dashed #30363d;border-radius:8px}}</style></head><body><div class="w"><div class="i">{m}</div></div></body></html>'
+def _ph(m): return _th.c(f'<html><head><style>html,body{{height:100%;margin:0;background:#0a0d12;color:#8b949e}}.w{{height:100%;display:flex;align-items:center;justify-content:center}}.i{{padding:24px;border:1px dashed #30363d;border-radius:8px}}</style></head><body><div class="w"><div class="i">{m}</div></div></body></html>')
 def _dbl(lo,hi,v,d,suf=""):
     s=QDoubleSpinBox();s.setRange(lo,hi);s.setDecimals(d);s.setValue(v);s.setMinimumWidth(100)
     if suf: s.setSuffix(suf)
@@ -75,6 +75,16 @@ def _fit(w,frac=.92,mw=1000,mh=640):
 
 def _nb():
     b=QPushButton("next >>");b.setEnabled(False);b.setFixedSize(QSize(80,28));b.setStyleSheet("background:#238636;font-size:9pt;padding:4px 10px;min-height:20px;font-weight:700");return b
+
+def _uvw(t):
+    t=t.strip()
+    if not t: return None
+    try:
+        from fractions import Fraction
+        v=np.array([float(Fraction(x)) for x in t.replace(',',' ').split()])
+    except Exception: raise ValueError(f"'{t}': enter three numbers, fractions allowed (1/2 1/2 0)")
+    if v.shape!=(3,) or not np.any(v): raise ValueError(f"'{t}': enter three numbers, not all zero")
+    return v
 
 class BW(QThread):
     progress=pyqtSignal(int);log=pyqtSignal(str);done=pyqtSignal(object);failed=pyqtSignal(str)
@@ -148,6 +158,10 @@ class T1(QWidget):
         dg.addWidget(QLabel("X:"),1,0,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.dpx,1,1);dg.addWidget(QLabel("Y:"),1,2,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.dpy,1,3)
         self.db_=_dbl(0,50,0,3," A");self.db_.setSpecialValueText("auto");self.dnu=_dbl(0,.5,.3,3)
         dg.addWidget(QLabel("|b|:"),2,0,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.db_,2,1);dg.addWidget(QLabel("nu:"),2,2,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.dnu,2,3)
+        self.dbv=QLineEdit();self.dbv.setPlaceholderText("e.g. 1/2 1/2 0");self.dlv=QLineEdit();self.dlv.setPlaceholderText("e.g. 1 -1 2")
+        tip="Optional, in lattice units [u v w]. When both are set they replace Type, Line and |b|."
+        for w in (self.dbv,self.dlv): w.setToolTip(tip)
+        dg.addWidget(QLabel("b [uvw]:"),3,0,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.dbv,3,1);dg.addWidget(QLabel("line [uvw]:"),3,2,Qt.AlignmentFlag.AlignRight);dg.addWidget(self.dlv,3,3)
         self.df.setVisible(False);dv.addWidget(self.df);self.dck.toggled.connect(self.df.setVisible)
         # Loop dislocation
         self.lck=QCheckBox("Dislocation loop (prismatic)");dv.addWidget(self.lck)
@@ -159,7 +173,7 @@ class T1(QWidget):
         self.lf.setVisible(False);dv.addWidget(self.lf);self.lck.toggled.connect(self.lf.setVisible)
         ll.addWidget(db)
         stb=QGroupBox("Analytical strain");stf=QFormLayout(stb);stf.setLabelAlignment(Qt.AlignmentFlag.AlignRight);stf.setVerticalSpacing(4)
-        self.strc=QComboBox();self.strc.addItems(["none","radial_gradient","edge_dislocation","random"]);stf.addRow("Type:",self.strc)
+        self.strc=QComboBox();self.strc.addItems(["none","radial_gradient","screw_dislocation","random"]);stf.addRow("Type:",self.strc)
         self.strm=_dbl(0,.1,1e-4,6);stf.addRow("eps:",self.strm);ll.addWidget(stb)
         self.bb=QPushButton("Build & Visualize");self.bb.setStyleSheet("background:#1f6feb;min-height:34px;font-size:11pt");self.bb.clicked.connect(self._bd);ll.addWidget(self.bb)
         self.pg=QProgressBar();ll.addWidget(self.pg);self.lg=QPlainTextEdit();self.lg.setReadOnly(True);self.lg.setMaximumHeight(65);ll.addWidget(self.lg);ll.addStretch();sc.setWidget(inner);split.addWidget(sc)
@@ -217,7 +231,11 @@ class T1(QWidget):
         cfg.STRAIN_TYPE=self.strc.currentText();cfg.STRAIN_MAGNITUDE=self.strm.value()
         if self.dck.isChecked():
             bv=self.db_.value() if self.db_.value()>0 else None
-            cfg.DISLOCATION=DislocationConfig(dtype=self.dt.currentText(),pos_frac=(self.dpx.value(),self.dpy.value()),line_dir=self.dd.currentText(),b_angstrom=bv,nu=self.dnu.value())
+            try: ub,ul=_uvw(self.dbv.text()),_uvw(self.dlv.text())
+            except ValueError as e: QMessageBox.warning(self,"Dislocation",str(e));return
+            M=cfg.lattice_vectors_cartesian
+            cfg.DISLOCATION=DislocationConfig(dtype=self.dt.currentText(),pos_frac=(self.dpx.value(),self.dpy.value()),line_dir=self.dd.currentText(),b_angstrom=bv,nu=self.dnu.value(),
+                b_vec=None if ub is None or ul is None else ub@M,line_vec=None if ub is None or ul is None else ul@M)
         if self.lck.isChecked():
             lbv=self.lb.value() if self.lb.value()>0 else None
             cfg.DISLOCATION_LOOP=DislocationLoopConfig(center_frac=(self.lcx.value(),self.lcy.value(),self.lcz.value()),radius_angstrom=self.lr.value(),b_angstrom=lbv,normal=self.ln.currentText(),nu=self.lnu2.value())
@@ -362,10 +380,10 @@ class T2(QWidget):
             for i,(_,r) in enumerate(df.iterrows()):
                 for j,txt in enumerate([r.get('hkl_display',r['hkl_str']),f"{r['d_Ang']:.4f}",f"{r['2theta']:.2f}",f"{r['theta_B']:.2f}",f"{r['|F|']:.1f}",f"{r['I_norm']:.3f}",""]):
                     it=QTableWidgetItem(txt);it.setFlags(it.flags()&~Qt.ItemFlag.ItemIsEditable)
-                    if r['BCDI_flag']: it.setForeground(QColor("#3fb950"))
+                    if r['BCDI_flag']: it.setForeground(QColor(_th.c("#3fb950")))
                     self.rt.setItem(i,j,it)
                 if r['BCDI_flag']:
-                    star=QTableWidgetItem("★");star.setFlags(star.flags()&~Qt.ItemFlag.ItemIsEditable);star.setForeground(QColor("#3fb950"));star.setFont(QFont("Segoe UI",14));star.setTextAlignment(Qt.AlignmentFlag.AlignCenter);self.rt.setItem(i,6,star)
+                    star=QTableWidgetItem("★");star.setFlags(star.flags()&~Qt.ItemFlag.ItemIsEditable);star.setForeground(QColor(_th.c("#3fb950")));star.setFont(QFont("Segoe UI",14));star.setTextAlignment(Qt.AlignmentFlag.AlignCenter);self.rt.setItem(i,6,star)
             bcdi=df[df['BCDI_flag']]
             if len(bcdi): self.rt.selectRow(bcdi.index[0])
             elif len(df): self.rt.selectRow(0)
@@ -388,7 +406,7 @@ class T2(QWidget):
         sel=self.rt.selectedItems()
         if sel and self._rdf is not None:
             row=sel[0].row()
-            if row<len(self._rdf): return self._rdf.iloc[row]['hkl']
+            if row<len(self._rdf): return self._rdf.iloc[row].get('hkl_canonical',self._rdf.iloc[row]['hkl'])
         return None
     def _rn(self):
         if self.config is None: return
@@ -407,7 +425,7 @@ class T2(QWidget):
             if self._rdf is not None and len(self._rdf)>0:
                 nearest=self._rdf.iloc[(self._rdf['2theta']-custom_2th).abs().argsort().iloc[0]]
                 c.ANGULAR_OFFSET_DEG=custom_2th-nearest['2theta']
-                hkl=nearest['hkl']  # use nearest reflection as base
+                hkl=nearest.get('hkl_canonical',nearest['hkl'])  # use nearest reflection as base
                 self.lg.appendPlainText(f"Custom 2th={custom_2th:.3f}, nearest={nearest['hkl_display']} at {nearest['2theta']:.3f}, offset={c.ANGULAR_OFFSET_DEG:.4f} deg")
             else:
                 c.ANGULAR_OFFSET_DEG=0.0
@@ -433,7 +451,11 @@ class T3(QWidget):
         self.nr=QCheckBox("Readout");self.nr.setToolTip("Integrating (CCD/CMOS) detectors only. Photon-counting "
             "detectors (EIGER, PILATUS, MAXIPIX, MERLIN, TIMEPIX) have no read noise.")
         self.na=QCheckBox("Air");self.nd=QCheckBox("Dead px");self.nh=QCheckBox("Hot px")
-        for c in(self.np_,self.nr,self.na,self.nd,self.nh): h.addWidget(c)
+        self.ndt=QCheckBox("Dead time");self.ndt.setToolTip("Paralysable counter: true rate r = counts/t is recorded as r*exp(-r*tau).\n"
+            "Needs a photon budget (Beam tab) to set the count rate. Off by default.")
+        self.tau=_dbl(1,10000,100,0," ns");self.tau.setMinimumWidth(80);self.tau.setToolTip("Dead time tau per pixel")
+        self.texp=_dbl(1e-4,1000,1,4," s");self.texp.setMinimumWidth(80);self.texp.setToolTip("Exposure time per frame")
+        for c in(self.np_,self.nr,self.na,self.nd,self.nh,self.ndt,self.tau,self.texp): h.addWidget(c)
         h.addSpacing(12);h.addWidget(QLabel("Frame:"));h.itemAt(h.count()-1).widget().setStyleSheet("color:#8b949e;font-size:9pt")
         self.frame=QComboBox();self.frame.addItems(["sample (lab, orthogonal q)","detector (raw, skewed)"])
         self.frame.setMaximumWidth(190);self.frame.currentTextChanged.connect(lambda _:self._rr());h.addWidget(self.frame)
@@ -467,6 +489,10 @@ class T3(QWidget):
         if self.na.isChecked(): o['air_scatter']=100.0
         if self.nd.isChecked(): o['dead_pixels_frac']=0.002
         if self.nh.isChecked(): o['hot_pixels_frac']=0.0005
+        if self.ndt.isChecked():
+            o['dead_time_s']=self.tau.value()*1e-9;o['exposure_s']=self.texp.value()
+            o.setdefault('n_photons',getattr(c,'N_PHOTONS',0) if c is not None else 0)
+            o.setdefault('photon_mode',getattr(c,'PHOTON_MODE','total') if c is not None else 'total')
         if not o: return None
         o.setdefault('poisson',False);o['counting']=bool(getattr(c,'DET_COUNTING',True))
         return o
@@ -663,7 +689,7 @@ class CDIStSplash(QSplashScreen):
         # Create a final pixmap with extra space for the loading bar + status text
         BAR_H = 64  # extra height below the logo for bar + text
         full = QPixmap(base_pix.width(), base_pix.height() + BAR_H)
-        full.fill(QColor("#0d1117"))   # dark background matching app theme
+        full.fill(QColor(_th.c("#0d1117")))
         p = QPainter(full)
         p.drawPixmap(0, 0, base_pix)
         p.end()
@@ -676,15 +702,15 @@ class CDIStSplash(QSplashScreen):
         # Loading bar overlay (drawn in drawContents)
     def _fallback_pixmap(self):
         pix = QPixmap(640, 280)
-        pix.fill(QColor("#0d1117"))
+        pix.fill(QColor(_th.c("#0d1117")))
         p = QPainter(pix)
         # Title
-        p.setPen(QColor("#e6edf3"))
+        p.setPen(QColor(_th.c("#e6edf3")))
         f = QFont(); f.setPointSize(48); f.setBold(True); f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4)
         p.setFont(f)
         p.drawText(QRect(0, 50, 640, 80), Qt.AlignmentFlag.AlignCenter, "CDI-ST")
         # Subtitle
-        p.setPen(QColor("#8b949e"))
+        p.setPen(QColor(_th.c("#8b949e")))
         f2 = QFont(); f2.setPointSize(13)
         p.setFont(f2)
         p.drawText(QRect(0, 150, 640, 30), Qt.AlignmentFlag.AlignCenter,
@@ -704,16 +730,16 @@ class CDIStSplash(QSplashScreen):
         bar_w = w - 80
         bar_h = 8
         # Track
-        painter.setBrush(QBrush(QColor("#161b22")))
-        painter.setPen(QPen(QColor("#30363d"), 1))
+        painter.setBrush(QBrush(QColor(_th.c("#161b22"))))
+        painter.setPen(QPen(QColor(_th.c("#30363d")), 1))
         painter.drawRoundedRect(bar_x, bar_y_top, bar_w, bar_h, 3, 3)
         # Filled portion
         if self._progress > 0:
-            painter.setBrush(QBrush(QColor("#4f98a3")))
+            painter.setBrush(QBrush(QColor(_th.c("#4f98a3"))))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(bar_x, bar_y_top, int(bar_w * self._progress / 100.0), bar_h, 3, 3)
         # Status text
-        painter.setPen(QColor("#8b949e"))
+        painter.setPen(QColor(_th.c("#8b949e")))
         f = QFont(); f.setPointSize(9)
         painter.setFont(f)
         painter.drawText(
@@ -741,20 +767,33 @@ class Launcher(QMainWindow):
             pix = QPixmap(logo)
             if not pix.isNull():
                 # Scale so it fits in the launcher width comfortably
-                pix = pix.scaledToWidth(520, Qt.TransformationMode.SmoothTransformation)
-                logo_label = QLabel()
-                logo_label.setPixmap(pix)
-                logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                logo_label.setStyleSheet("background:transparent")
-                v.addWidget(logo_label)
+                self._logo = pix.scaledToWidth(520, Qt.TransformationMode.SmoothTransformation)
+                self.logo_label = QLabel()
+                self.logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.logo_label.setStyleSheet("background:transparent")
+                self._set_logo()
+                v.addWidget(self.logo_label)
             else:
                 self._add_text_header(v)
         else:
             self._add_text_header(v)
         v.addSpacing(6)
+        row = QHBoxLayout()
         choose = QLabel("Choose a module:")
         choose.setStyleSheet("color:#e6edf3;font-size:10pt;background:transparent")
-        v.addWidget(choose)
+        row.addWidget(choose)
+        row.addStretch()
+        self.theme_btn = QPushButton()
+        self.theme_btn.setStyleSheet(
+            "background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:4px 14px;"
+            "border-radius:12px;font-size:9pt;font-weight:600;min-height:16px"
+        )
+        self.theme_btn.setToolTip("Light or dark interface; exported figures follow it")
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        self._theme_label()
+        row.addWidget(self.theme_btn)
+        v.addLayout(row)
         # Mode buttons (no tooltips: labels are self-explanatory)
         sim_btn = QPushButton("BCDI Simulation")
         sim_btn.setStyleSheet(
@@ -790,6 +829,24 @@ class Launcher(QMainWindow):
         )
         self.credit.adjustSize()
         self._reposition_credit()
+    def _set_logo(self):
+        pix = self._logo
+        if _th.is_light():
+            # the logo has a dark background: show it as a rounded card on the cream window
+            out = QPixmap(pix.size()); out.fill(Qt.GlobalColor.transparent)
+            p = QPainter(out); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            path = QPainterPath(); path.addRoundedRect(QRectF(out.rect()), 12, 12)
+            p.setClipPath(path); p.drawPixmap(0, 0, pix); p.end()
+            pix = out
+        self.logo_label.setPixmap(pix)
+    def _theme_label(self):
+        self.theme_btn.setText("\u263e  Dark mode" if _th.is_light() else "\u2600  Light mode")
+    def _toggle_theme(self):
+        light = not _th.is_light()
+        QSettings("CDI-ST", "CDI-ST").setValue("theme", "light" if light else "dark")
+        _th.switch(QApplication.instance(), light, QSS)
+        self._theme_label()
+        if hasattr(self, 'logo_label'): self._set_logo()
     def _add_text_header(self, layout):
         title = QLabel("CDI-ST")
         title.setStyleSheet(
@@ -851,11 +908,10 @@ def _excepthook(t,v,tb):
 
 def main():
     sys.excepthook=_excepthook
-    app=QApplication(sys.argv);app.setStyle("Fusion");pal=QPalette()
+    app=QApplication(sys.argv);app.setStyle("Fusion")
     app.installEventFilter(_NoWheel(app))
-    for r,c in[(QPalette.ColorRole.Window,"#0d1117"),(QPalette.ColorRole.WindowText,"#e6edf3"),(QPalette.ColorRole.Base,"#0d1117"),(QPalette.ColorRole.AlternateBase,"#161b22"),(QPalette.ColorRole.Text,"#e6edf3"),(QPalette.ColorRole.Button,"#21262d"),(QPalette.ColorRole.ButtonText,"#e6edf3"),(QPalette.ColorRole.Highlight,"#1f6feb"),(QPalette.ColorRole.HighlightedText,"#ffffff")]:
-        pal.setColor(r,QColor(c))
-    app.setPalette(pal);app.setStyleSheet(QSS)
+    _th.set_light(QSettings("CDI-ST","CDI-ST").value("theme","dark")=="light")
+    _th.install(app);_th.apply(app,QSS)
     sp=CDIStSplash();sp.show();app.processEvents()
     for pct,msg in[(10,"Initializing Qt..."),(30,"Loading core modules..."),(55,"Loading NN modules..."),(80,"Preparing UI..."),(100,"Ready")]:
         sp.set_progress(pct,msg);app.processEvents();time.sleep(0.18)

@@ -8,7 +8,7 @@ from torch.amp import GradScaler, autocast
 from pathlib import Path
 
 from .nn_dataset import BCDIDataset, create_dataloaders
-from .nn_phase_model import CDI_NN, BCDIPhaseLoss, count_parameters
+from .nn_phase_model import CDI_NN, BCDIPhaseLoss, count_parameters, load_weights
 
 
 def train_one_epoch(
@@ -16,21 +16,23 @@ def train_one_epoch(
 ):
 
     model.train()
-    running = {'total': 0, 'mse': 0, 'fft_consistency': 0, 'smoothness': 0}
+    running = {'total': 0, 'density': 0, 'phase': 0, 'fourier': 0}
     n_batches = 0
 
     for batch_idx, batch in enumerate(loader):
         inp = batch['input'].to(device)
         target = batch['target_phase'].to(device)
         support = batch['support'].to(device)
+        diff_amp = batch['diff_amp'].to(device)
+        density = batch['density'].to(device)
 
         optimizer.zero_grad(set_to_none=True)
 
-        # Mixed precision forward
+        # Mixed precision forward; the loss runs in float32
         with autocast('cuda', enabled=(device.type == 'cuda')):
             pred = model(inp)
-            losses = loss_fn(pred, target, support, inp)
-            loss = losses['total']
+        losses = loss_fn(pred, target, support, diff_amp, density_true=density)
+        loss = losses['total']
 
         # Backward with gradient scaling
         scaler.scale(loss).backward()
@@ -57,17 +59,19 @@ def train_one_epoch(
 def validate(model, loader, loss_fn, device):
 
     model.eval()
-    running = {'total': 0, 'mse': 0, 'fft_consistency': 0, 'smoothness': 0}
+    running = {'total': 0, 'density': 0, 'phase': 0, 'fourier': 0}
     n_batches = 0
 
     for batch in loader:
         inp = batch['input'].to(device)
         target = batch['target_phase'].to(device)
         support = batch['support'].to(device)
+        diff_amp = batch['diff_amp'].to(device)
+        density = batch['density'].to(device)
 
         with autocast('cuda', enabled=(device.type == 'cuda')):
             pred = model(inp)
-            losses = loss_fn(pred, target, support, inp)
+        losses = loss_fn(pred, target, support, diff_amp, density_true=density)
 
         for k in running:
             if k in losses:
@@ -80,6 +84,8 @@ def validate(model, loader, loss_fn, device):
 def save_checkpoint(model, optimizer, scheduler, scaler, epoch, val_loss, path):
     torch.save({
         'epoch': epoch,
+        'base_channels': model.enc1.conv[0].out_channels,
+        'out_channels': model.out_channels,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'scheduler_state_dict': scheduler.state_dict(),
@@ -91,7 +97,9 @@ def save_checkpoint(model, optimizer, scheduler, scaler, epoch, val_loss, path):
 def load_checkpoint(path, model, optimizer=None, scheduler=None, scaler=None):
 
     ckpt = torch.load(path, map_location='cpu', weights_only=False)
-    model.load_state_dict(ckpt['model_state_dict'])
+    if not load_weights(model, ckpt['model_state_dict']):
+        print("  Checkpoint has the phase head only: density head starts untrained, optimizer reset")
+        return ckpt.get('epoch', 0), float('inf')
     if optimizer and 'optimizer_state_dict' in ckpt:
         optimizer.load_state_dict(ckpt['optimizer_state_dict'])
     if scheduler and 'scheduler_state_dict' in ckpt:
@@ -105,12 +113,12 @@ def train(
     data_dir: str,
     output_dir: str = './checkpoints',
     epochs: int = 50,
-    batch_size: int = 8,
+    batch_size: int = 4,
     lr: float = 1e-3,
     base_channels: int = 32,
     loss_alpha: float = 1.0,
-    loss_beta: float = 0.1,
-    loss_gamma: float = 0.01,
+    loss_beta: float = 0.5,
+    loss_gamma: float = 0.1,
     patience: int = 15,
     resume: str = None,
     num_workers: int = 4,
@@ -136,7 +144,7 @@ def train(
     print(f"  Batch size:   {batch_size}")
     print(f"  LR:           {lr}")
     print(f"  Base ch:      {base_channels}")
-    print(f"  Loss weights: α={loss_alpha} β={loss_beta} γ={loss_gamma}")
+    print(f"  Loss weights: α density={loss_alpha} β phase={loss_beta} γ Fourier={loss_gamma}")
     print(f"  Patience:     {patience}")
 
     # Data
@@ -146,7 +154,7 @@ def train(
     )
 
     # Model
-    model = CDI_NN(in_channels=1, base_channels=base_channels).to(device)
+    model = CDI_NN(in_channels=1, out_channels=2, base_channels=base_channels).to(device)
     n_params = count_parameters(model)
     print(f"  Parameters:   {n_params:,}")
 
@@ -174,8 +182,8 @@ def train(
     log_writer = csv.writer(log_file)
     if not log_exists:
         log_writer.writerow([
-            'epoch', 'lr', 'train_loss', 'train_mse', 'train_fft', 'train_smooth',
-            'val_loss', 'val_mse', 'val_fft', 'val_smooth', 'time_sec'
+            'epoch', 'lr', 'train_loss', 'train_density', 'train_phase', 'train_fourier',
+            'val_loss', 'val_density', 'val_phase', 'val_fourier', 'time_sec'
         ])
 
     # Training loop
@@ -201,23 +209,18 @@ def train(
 
         # Log
         print(
-            f"  train: loss={train_losses['total']:.5f} "
-            f"mse={train_losses['mse']:.5f} "
-            f"fft={train_losses.get('fft_consistency', 0):.5f}"
+            f"  train: loss={train_losses['total']:.5f} density={train_losses['density']:.5f} "
+            f"phase={train_losses['phase']:.5f} fourier={train_losses['fourier']:.5f}"
         )
         print(
-            f"  val:   loss={val_losses['total']:.5f} "
-            f"mse={val_losses['mse']:.5f} "
-            f"fft={val_losses.get('fft_consistency', 0):.5f}  "
-            f"({elapsed:.1f}s)"
+            f"  val:   loss={val_losses['total']:.5f} density={val_losses['density']:.5f} "
+            f"phase={val_losses['phase']:.5f} fourier={val_losses['fourier']:.5f}  ({elapsed:.1f}s)"
         )
 
         log_writer.writerow([
             epoch + 1, lr_now,
-            train_losses['total'], train_losses['mse'],
-            train_losses.get('fft_consistency', 0), train_losses.get('smoothness', 0),
-            val_losses['total'], val_losses['mse'],
-            val_losses.get('fft_consistency', 0), val_losses.get('smoothness', 0),
+            train_losses['total'], train_losses['density'], train_losses['phase'], train_losses['fourier'],
+            val_losses['total'], val_losses['density'], val_losses['phase'], val_losses['fourier'],
             elapsed,
         ])
         log_file.flush()
@@ -287,12 +290,12 @@ if __name__ == '__main__':
     parser.add_argument('--data_dir', type=str, default='./training_data')
     parser.add_argument('--output_dir', type=str, default='./checkpoints')
     parser.add_argument('--epochs', type=int, default=50)
-    parser.add_argument('--batch_size', type=int, default=8)
+    parser.add_argument('--batch_size', type=int, default=4)
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--base_channels', type=int, default=32)
-    parser.add_argument('--loss_alpha', type=float, default=1.0)
-    parser.add_argument('--loss_beta', type=float, default=0.1)
-    parser.add_argument('--loss_gamma', type=float, default=0.01)
+    parser.add_argument('--loss_alpha', type=float, default=1.0, help='density term')
+    parser.add_argument('--loss_beta', type=float, default=0.5, help='phase term')
+    parser.add_argument('--loss_gamma', type=float, default=0.1, help='Fourier term')
     parser.add_argument('--patience', type=int, default=15)
     parser.add_argument('--resume', type=str, default=None)
     parser.add_argument('--num_workers', type=int, default=4)

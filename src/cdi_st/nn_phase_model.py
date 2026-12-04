@@ -47,15 +47,18 @@ class UpBlock(nn.Module):
 
 
 class CDI_NN(nn.Module):
+    # channel 0: phase in units of pi (tanh); channel 1, when out_channels = 2: density
+    # in [0, 1] (sigmoid). Checkpoints from before 0.4.0 have the phase channel only.
 
     def __init__(
         self,
         in_channels: int = 1,
-        out_channels: int = 1,
+        out_channels: int = 2,
         base_channels: int = 32,
     ):
         super().__init__()
         C = base_channels
+        self.out_channels = out_channels
 
         # Encoder
         self.enc1 = ConvBlock3D(in_channels, C)       # → C
@@ -75,7 +78,6 @@ class CDI_NN(nn.Module):
             nn.Conv3d(C, C // 2, kernel_size=1),
             nn.LeakyReLU(0.1, inplace=True),
             nn.Conv3d(C // 2, out_channels, kernel_size=1),
-            nn.Tanh(),  # Phase ∈ [-1, 1] (multiply by π for radians)
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -93,93 +95,110 @@ class CDI_NN(nn.Module):
         d2 = self.dec2(d3, s2)        # [B, 2C, N/2, N/2, N/2]
         d1 = self.dec1(d2, s1)        # [B, C,  N,   N,   N]
 
-        # Output
-        return self.out_conv(d1)      # [B, 1,  N,   N,   N]
+        h = self.out_conv(d1)
+        if self.out_channels == 1:
+            return torch.tanh(h)
+        return torch.cat([torch.tanh(h[:, :1]), torch.sigmoid(h[:, 1:2])], dim=1)
+
+
+def output_channels(state_dict) -> int:
+    w = state_dict.get('out_conv.2.weight')
+    return int(w.shape[0]) if w is not None else 1
+
+
+def load_weights(model, state_dict) -> bool:
+    # True if the checkpoint fits exactly. A phase-only checkpoint (before 0.4.0)
+    # loaded into a phase + density model keeps its phase head; density starts fresh.
+    try:
+        model.load_state_dict(state_dict)
+        return True
+    except RuntimeError:
+        own = model.state_dict()
+        for k, v in state_dict.items():
+            if k not in own: continue
+            if own[k].shape == v.shape:
+                own[k].copy_(v)
+            elif k.startswith('out_conv.2.') and v.shape[1:] == own[k].shape[1:]:
+                n = min(v.shape[0], own[k].shape[0])
+                own[k][:n].copy_(v[:n])
+            else:
+                raise
+        return False
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Loss functions
 # ═══════════════════════════════════════════════════════════════════════════════
 
+_AX = (-3, -2, -1)
+
+
+def wrap_pi(x):
+    # phase difference in units of pi, wrapped to (-1, 1]
+    return torch.atan2(torch.sin(torch.pi * x), torch.cos(torch.pi * x)) / torch.pi
+
+
+def invert(x):
+    # r -> -r about the fftshift centre (index N//2): flip, then roll by 1 on even axes
+    x = torch.flip(x, dims=_AX)
+    return torch.roll(x, shifts=tuple(1 - n % 2 for n in x.shape[-3:]), dims=_AX)
+
+
+def fourier_amplitude(psi):
+    # same centring and sign as the data generator: |fftshift(fftn(ifftshift(psi)))|
+    return torch.abs(torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psi, dim=_AX), dim=_AX), dim=_AX))
+
+
 class BCDIPhaseLoss(nn.Module):
+    # L = alpha <(rho_hat - rho)^2>  (mean over the grid)
+    #   + beta  <wrap(phi_hat - phi - c)^2>_S   (phi in units of pi, c the circular mean)
+    #   + gamma | |F[psi_hat]|/|F[psi_hat]|_2 - |F_meas|/|F_meas|_2 |^2,  psi_hat = rho_hat e^(i pi phi_hat)
+    # Each sample keeps the smaller density + phase loss of its target and of the twin
+    # (rho(-r), -phi(-r), S(-r)); |F| is the same for both, so the Fourier term is not affected.
 
-
-    def __init__(self,
-                 alpha_amp: float = None, beta_phase: float = None,
-                 gamma_diff: float = None,
-                 alpha: float = 1.0, beta: float = 0.1, gamma: float = 0.01):
+    def __init__(self, alpha: float = 1.0, beta: float = 0.5, gamma: float = 0.1,
+                 alpha_amp: float = None, beta_phase: float = None, gamma_diff: float = None):
         super().__init__()
-        # The GUI's descriptive names take precedence; fall back to the
-        # Greek-letter ones (kept for backward compatibility with old scripts)
         self.alpha = alpha_amp if alpha_amp is not None else alpha
-        self.beta  = beta_phase if beta_phase is not None else beta
+        self.beta = beta_phase if beta_phase is not None else beta
         self.gamma = gamma_diff if gamma_diff is not None else gamma
 
-    def forward(
-        self,
-        phase_pred: torch.Tensor,
-        phase_true: torch.Tensor,
-        support: torch.Tensor,
-        amplitude: torch.Tensor = None,
-        diff_amp: torch.Tensor = None,
-    ) -> dict:
+    def forward(self, pred=None, phase_true=None, support=None, amplitude=None,
+                density_true=None, phase_pred=None, diff_amp=None) -> dict:
+        pred = phase_pred if pred is None else pred
+        amplitude = diff_amp if amplitude is None else amplitude
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            phi = pred[:, 0].float()
+            rho_hat = pred[:, 1].float() if pred.shape[1] > 1 else None
+            S = support[:, 0].float()
+            rho = S if density_true is None else density_true[:, 0].float()
+            phi_t = phase_true[:, 0].float()
 
-        # Accept either keyword for the amplitude tensor
-        if amplitude is None and diff_amp is not None:
-            amplitude = diff_amp
-        # ── 1. Masked MSE loss ────────────────────────────────────────────
-        n_support = support.sum().clamp(min=1)
-        mse = ((phase_pred - phase_true) ** 2 * support).sum() / n_support
+            terms = []
+            for pt, st, rt in ((phi_t, S, rho), (-invert(phi_t), invert(S), invert(rho))):
+                d = wrap_pi(phi - pt)
+                c = torch.atan2((st * torch.sin(torch.pi * d)).sum(_AX),
+                                (st * torch.cos(torch.pi * d)).sum(_AX)) / torch.pi
+                d = wrap_pi(d - c[:, None, None, None])
+                lp = (st * d ** 2).sum(_AX) / st.sum(_AX).clamp(min=1.0)
+                lr = (((rho_hat - rt) ** 2).mean(_AX) if rho_hat is not None else torch.zeros_like(lp))
+                terms.append((self.alpha * lr + self.beta * lp, lr, lp))
+            twin = terms[1][0] < terms[0][0]
+            l_rho = torch.where(twin, terms[1][1], terms[0][1])
+            l_phi = torch.where(twin, terms[1][2], terms[0][2])
 
-        result = {'mse': mse}
-        total = self.alpha * mse
+            l_f = torch.zeros_like(l_phi)
+            if amplitude is not None and self.gamma > 0:
+                dens = rho_hat if rho_hat is not None else S
+                a = fourier_amplitude(dens * torch.exp(1j * torch.pi * phi))
+                m = amplitude[:, 0].float()
+                a = a / a.pow(2).sum(_AX, keepdim=True).sqrt().clamp(min=1e-12)
+                m = m / m.pow(2).sum(_AX, keepdim=True).sqrt().clamp(min=1e-12)
+                l_f = ((a - m) ** 2).sum(_AX)
 
-        # ── 2. FFT consistency loss ───────────────────────────────────────
-        if amplitude is not None and self.beta > 0:
-            # Construct complex object: support * exp(i * phase_pred * π)
-            phase_rad = phase_pred * torch.pi
-            obj = support * torch.exp(1j * phase_rad.squeeze(1))
-
-            # Forward FFT
-            obj_fft = torch.fft.fftshift(
-                torch.fft.fftn(torch.fft.ifftshift(obj, dim=(-3, -2, -1)),
-                               dim=(-3, -2, -1)),
-                dim=(-3, -2, -1)
-            )
-
-            # The amplitude of the FFT should match the measured amplitude
-            pred_amp = torch.abs(obj_fft)
-            # Normalize both to compare shapes rather than absolute values
-            pred_amp_n = pred_amp / (pred_amp.max() + 1e-8)
-            true_amp_n = amplitude.squeeze(1) / (amplitude.squeeze(1).max() + 1e-8)
-
-            fft_loss = F.mse_loss(pred_amp_n, true_amp_n)
-            result['fft_consistency'] = fft_loss
-            total = total + self.beta * fft_loss
-
-        # ── 3. Gradient smoothness ────────────────────────────────────────
-        if self.gamma > 0:
-            # Finite differences along each axis (inside support)
-            dx = (phase_pred[:, :, 1:, :, :] - phase_pred[:, :, :-1, :, :]) ** 2
-            dy = (phase_pred[:, :, :, 1:, :] - phase_pred[:, :, :, :-1, :]) ** 2
-            dz = (phase_pred[:, :, :, :, 1:] - phase_pred[:, :, :, :, :-1]) ** 2
-
-            # Mask with support (intersection of adjacent voxels)
-            sx = support[:, :, 1:, :, :] * support[:, :, :-1, :, :]
-            sy = support[:, :, :, 1:, :] * support[:, :, :, :-1, :]
-            sz = support[:, :, :, :, 1:] * support[:, :, :, :, :-1]
-
-            smooth = (
-                (dx * sx).sum() / sx.sum().clamp(min=1) +
-                (dy * sy).sum() / sy.sum().clamp(min=1) +
-                (dz * sz).sum() / sz.sum().clamp(min=1)
-            ) / 3.0
-
-            result['smoothness'] = smooth
-            total = total + self.gamma * smooth
-
-        result['total'] = total
-        return result
+            total = (self.alpha * l_rho + self.beta * l_phi + self.gamma * l_f).mean()
+        return {'total': total, 'density': l_rho.mean(), 'phase': l_phi.mean(),
+                'fourier': l_f.mean(), 'twin_fraction': twin.float().mean()}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -211,23 +230,16 @@ def model_summary(model: nn.Module, grid_size: int = 64):
 
 
 if __name__ == '__main__':
-    # Test model creation and forward pass
     model = CDI_NN(in_channels=1, base_channels=32)
     model_summary(model, grid_size=64)
-
-    # Test forward pass
     x = torch.randn(2, 1, 64, 64, 64)
     with torch.no_grad():
         y = model(x)
-    print(f"Input:  {x.shape}  range [{x.min():.2f}, {x.max():.2f}]")
-    print(f"Output: {y.shape}  range [{y.min():.2f}, {y.max():.2f}]")
-
-    # Test loss
-    loss_fn = BCDIPhaseLoss(alpha=1.0, beta=0.1, gamma=0.01)
-    phase_true = torch.randn(2, 1, 64, 64, 64).clamp(-1, 1)
-    support = (torch.randn(2, 1, 64, 64, 64) > 0).float()
+    print(f"Input:  {x.shape}")
+    print(f"Output: {y.shape}  phase [{y[:, 0].min():.2f}, {y[:, 0].max():.2f}]  density [{y[:, 1].min():.2f}, {y[:, 1].max():.2f}]")
+    loss_fn = BCDIPhaseLoss()
+    phase_true = torch.rand(2, 1, 64, 64, 64) * 2 - 1
+    support = (torch.rand(2, 1, 64, 64, 64) > 0.9).float()
     amplitude = torch.rand(2, 1, 64, 64, 64)
-
-    losses = loss_fn(y, phase_true, support, amplitude)
-    for k, v in losses.items():
+    for k, v in loss_fn(y, phase_true, support, amplitude).items():
         print(f"  {k}: {v.item():.4f}")

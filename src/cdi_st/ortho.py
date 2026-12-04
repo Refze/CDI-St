@@ -84,6 +84,14 @@ def apply_photons(vol, n_photons, mode='total', poisson=True, seed=None):
     return v.astype(np.float32)
 
 
+def apply_dead_time(counts, tau_s, t_exp_s):
+    # paralysable counter: true rate r = counts/t_exp is recorded as r*exp(-r*tau)
+    if not tau_s or tau_s <= 0 or not t_exp_s or t_exp_s <= 0:
+        return np.asarray(counts)
+    r = np.asarray(counts, np.float64) / float(t_exp_s)
+    return float(t_exp_s) * r * np.exp(-r * float(tau_s))
+
+
 def detector_noise(vol, dark_cps=0.0, exposure_s=1.0, readout_e=0.0,
                    dead_frac=0.0, hot_frac=0.0, seed=None):
     """Instrument effects applied after the photon budget.
@@ -102,3 +110,30 @@ def detector_noise(vol, dark_cps=0.0, exposure_s=1.0, readout_e=0.0,
         i = rng.choice(v.size, int(hot_frac * v.size), replace=False)
         v.flat[i] = max(v.max(), 1.0) * rng.uniform(1, 5, i.size)
     return v.astype(np.float32)
+
+
+def orthogonalise_object(obj, A, spacing=None, support=None, order=1, max_side=512):
+    # shear correction in real space (Maddali et al., J. Appl. Cryst. 53, 393, 2020):
+    # voxel m sits at r = A @ (m - N//2); real and imaginary parts are interpolated
+    # separately, never the wrapped phase. Returns object, support, spacing, centre.
+    obj = np.asarray(obj)
+    A = np.asarray(A, float)
+    c = np.array(obj.shape) // 2
+    h = float(spacing) if spacing else float(np.linalg.norm(A, axis=0).min())
+    reg = (np.asarray(support) > 0.5) if support is not None else (np.abs(obj) > 0)
+    if not reg.any(): reg = np.ones(obj.shape, bool)
+    pos = (np.argwhere(reg) - c) @ A.T
+    lo, hi = pos.min(0) - 2 * h, pos.max(0) + 2 * h
+    n = int(np.ceil(float(np.max(hi - lo)) / h)) + 1
+    n += n % 2
+    if n > max_side:
+        raise ValueError(f"orthogonal grid would be {n}^3 at {h:.3g} spacing; pass a larger spacing")
+    mid = 0.5 * (lo + hi)
+    ax = (np.arange(n) - n // 2) * h
+    X = np.stack(np.meshgrid(ax + mid[0], ax + mid[1], ax + mid[2], indexing='ij')).reshape(3, -1)
+    m = np.linalg.solve(A, X) + c[:, None]
+    re = map_coordinates(np.real(obj).astype(np.float64), m, order=order, mode='constant', cval=0.0)
+    im = map_coordinates(np.imag(obj).astype(np.float64), m, order=order, mode='constant', cval=0.0)
+    sup = map_coordinates(reg.astype(np.float64), m, order=1, mode='constant', cval=0.0) > 0.5
+    shp = (n, n, n)
+    return (re + 1j * im).reshape(shp).astype(np.complex64), sup.reshape(shp), h, mid

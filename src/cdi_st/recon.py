@@ -105,7 +105,8 @@ def fit_quality(rho, data, mask=None, draws=3, seed=0, n_max=400_000):
 
 
 def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None,
-             sw_every=20, sw_sigma=(3.0, 1.0), sw_thr=0.2, sw_max_frac=0.35, seed=0, cb=None):
+             sw_every=20, sw_sigma=(3.0, 1.0), sw_thr=0.2, sw_max_frac=0.35, seed=0, cb=None,
+             init=None):
     raw = np.asarray(data, np.float64)
     fin = np.isfinite(raw)
     if not fin.all():
@@ -120,7 +121,10 @@ def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None
     sup = auto_support(data) if support is None else np.asarray(support, bool)
     if not sup.any(): sup = auto_support(data)
 
-    rho = _Fi(amp * np.exp(2j * np.pi * rng.random(amp.shape))) * sup
+    if init is not None:
+        rho = np.asarray(init, np.complex128) * sup
+    else:
+        rho = _Fi(amp * np.exp(2j * np.pi * rng.random(amp.shape))) * sup
     errs, it = [], 0
     s0, s1 = sw_sigma
     stop = False
