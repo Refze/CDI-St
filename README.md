@@ -106,6 +106,12 @@ You can:
   an arbitrary Burgers vector
 
 The 3D lattice view (powered by Plotly) shows every atom in the supercell.
+With **Strain** ticked, atoms are coloured by their local strain (RMS change of
+their nearest-neighbour distances against the ideal lattice), which peaks at a
+dislocation core. The panel hides weakly strained atoms and can colour by
+displacement |u| instead. With **Dislocation** ticked, the whole crystal stays
+visible, the dislocation line or loop is drawn, and the atoms within the core
+radius are coloured; a section plane through the line opens the crystal.
 
 ### 2. Beam : define the X-ray geometry
 
@@ -134,6 +140,11 @@ and in an interactive 3D Plotly viewer with iso-surface controls.
 
 You can export the simulation as a `.npz` file ready for the data-analysis side,
 or for use as ground truth when training NNs.
+The export writes the central 64³ q-box around the Bragg peak by default (128³
+or the full grid are options). Cropping in q keeps the q step and the
+oversampling, so files stay near 1 MB and match the networks' grid. The file
+also holds the true phase and support, which the Reconstruction tab uses for its
+ground-truth comparison.
 
 ---
 
@@ -200,6 +211,12 @@ SPEC + EDF scan from ID01 directly via the dialog. Choose:
   Needs the second checkpoint. (still in need of further work)
 
 If refinement comes out worse than the network alone, the network output is kept.
+
+The **SW** box sets the shrink-wrap threshold (0.2 by default): every 10 HIO/RAAR
+iterations the support becomes the region where the amplitude, blurred by a
+Gaussian of width 2 to 1 voxel, exceeds this fraction of its maximum. A looser
+support lowers R without improving the object. Phase and strain maps are drawn on
+the particle, the voxels where |ρ| reaches 0.3 of its maximum.
 
 The output is a complex object (amplitude + phase), a binary support, the
 R-factor convergence curve, and 2D slices at the COM of the reconstruction.

@@ -22,6 +22,7 @@ scikit-image>=0.20
 
 # Crystallography (CIF import, structure factor calculation)
 diffpy.structure>=3.1
+pymatgen>=2022.0
 
 # 3D plotly views (lattice viewer, Bragg peak rocking-curve viewer)
 plotly>=5.13

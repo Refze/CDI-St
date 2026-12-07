@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cdi-stools"
-version = "0.4.1"
+version = "0.4.2"
 description = "Coherent Diffraction Imaging Simulation Tools: BCDI simulation and NN-based phase retrieval"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -50,6 +50,7 @@ dependencies = [
     "hdf5plugin>=4.0",
     "scikit-image>=0.20",
     "diffpy.structure>=3.1",
+    "pymatgen>=2022.0",
     "plotly>=5.13",
 ]
 
@@ -65,7 +66,7 @@ vtk = [
 ]
 # Everything
 all = [
-    "cdi-st[id01,vtk]",
+    "cdi-stools[id01,vtk]",
 ]
 # Development
 dev = [
@@ -84,6 +85,7 @@ Changelog = "https://github.com/SAIDIsoufiane/CDI-St/blob/main/CHANGELOG.md"
 # Console command: typing `cdi-st` in the terminal launches the GUI
 [project.scripts]
 cdi-st = "cdi_st.bcdi_gui:main"
+cdi-stools = "cdi_st.bcdi_gui:main"
 
 # ── Hatchling build configuration ───────────────────────────────────────────
 # Tell Hatchling where the source lives and which non-Python files to include.

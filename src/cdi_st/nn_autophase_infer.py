@@ -36,6 +36,24 @@ class AutoPhaseResult:
 # Data loading (supports both .npz and .h5)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def checkpoint_grid(path, ckpt=None):
+    # checkpoint, then its _config.json, then _N<grid> in the file name
+    import json, re
+    p = Path(path)
+    if ckpt is None:
+        ckpt = torch.load(p, map_location='cpu', weights_only=False)
+    g = ckpt.get('grid_size') if isinstance(ckpt, dict) else None
+    if g: return int(g)
+    for js in (p.with_name(p.stem + '_config.json'), p.with_name('train_config.json'), p.with_name('config.json')):
+        try:
+            g = json.loads(js.read_text()).get('grid_size')
+            if g: return int(g)
+        except Exception:
+            pass
+    m = re.search(r'_N(\d{2,3})(?:_|$)', p.stem)
+    return int(m.group(1)) if m else None
+
+
 def checkpoint_channels(ckpt):
     # width a checkpoint was trained with: stored, or the output count of its first 3D conv
     if isinstance(ckpt, (str, Path)):
@@ -53,9 +71,10 @@ def load_input(path: str, target_size: int = 64,
                 apply_gap_mask: bool = True) -> tuple:
 
     p = Path(path)
+    from cdi_st.nn_experimental_loader import read_flat
+    data = read_flat(p) if p.suffix.lower() in ('.npz', '.h5', '.hdf5') else None
 
-    if p.suffix == '.npz':
-        data = np.load(p)
+    if data is not None:
         if 'diffraction' in data:
             diff = data['diffraction'].astype(np.float32)
         elif 'diffraction_volume' in data:
@@ -68,9 +87,12 @@ def load_input(path: str, target_size: int = 64,
         truth = None
         if 'phase_true' in data and 'support' in data:
             truth = {
-                'phase_true': data['phase_true'],
-                'support': data['support'],
+                'phase_true': np.asarray(data['phase_true'], np.float32),
+                'support': np.asarray(data['support'], np.float32),
             }
+            if 'object_bandlimited' in data:
+                b = np.asarray(data['object_bandlimited'])
+                truth['object_bl'] = (b[0].astype(np.float32) + 1j * b[1].astype(np.float32)) if b.ndim == 4 else b.astype(np.complex64)
 
         # If this looks like experimental data (no ground truth), check
         # for detector gaps and fill them. Simulated data typically has
@@ -93,7 +115,7 @@ def load_input(path: str, target_size: int = 64,
             voxel_nm = np.asarray(data['voxel_size_nm'], dtype=np.float32)
         return diff, truth, voxel_nm
 
-    elif p.suffix == '.h5':
+    elif p.suffix.lower() in ('.h5', '.hdf5'):
         from cdi_st.nn_experimental_loader import load_h5_diffraction
         diff = load_h5_diffraction(path, target_size=target_size)
         return diff, None, None
@@ -141,7 +163,7 @@ def nn_only_infer(
     # learned features are spatially miscalibrated and produces garbage with
     # an empty center (the dreaded "cross artifact").
     N_input = diffraction.shape[0]
-    expected_N = ckpt.get('grid_size', None)
+    expected_N = checkpoint_grid(model_path, ckpt)
     if expected_N is not None and expected_N != N_input:
         # Real mismatch: useful warning
         print(f"[nn_only] WARNING: grid size mismatch! Model trained at {expected_N}\u00b3, "
@@ -350,6 +372,11 @@ def _center_object(obj_3d, amp, phase, support, voxel_threshold=0.10):
     return obj_new, amp_new, phase_new, sup_new
 
 
+# shrink-wrap: Gaussian width 2 -> 1 voxel over HIO/RAAR, threshold 0.2 of the blurred maximum
+SW_THRESHOLD = 0.20
+SW_SIGMA = (2.0, 1.0)
+
+
 def refined_infer(
     diffraction: np.ndarray,
     model_path: str,
@@ -364,9 +391,11 @@ def refined_infer(
     use_shrink_wrap: bool = True,
     max_support_fraction: float = 0.20,
     algorithm: str = 'hybrid',
+    sw_threshold: float = None,
 ) -> AutoPhaseResult:
 
     t0 = time.time()
+    sw_threshold = SW_THRESHOLD if sw_threshold is None else sw_threshold
 
     # Step 1: NN prediction
     nn_result = nn_only_infer(
@@ -442,8 +471,8 @@ def refined_infer(
         algorithm=algorithm,
         use_shrink_wrap=use_shrink_wrap,
         shrink_wrap_interval=10,
-        shrink_wrap_threshold=0.10,
-        shrink_wrap_sigma=2.0,
+        shrink_wrap_threshold=sw_threshold,
+        shrink_wrap_sigma=SW_SIGMA,
         max_support_fraction=max_support_fraction,
     )
 
@@ -607,6 +636,7 @@ def ensemble_infer(
     n_raar: int = 50,
     n_er: int = 20,
     weight_strategy: str = 'auto',
+    sw_threshold: float = None,
 ) -> AutoPhaseResult:
 
     t0 = time.time()
@@ -624,7 +654,7 @@ def ensemble_infer(
             return refined_infer(
                 diffraction, autophase_model,
                 base_channels=base_channels_autophase,
-                n_hio=n_hio, n_raar=n_raar, n_er=n_er,
+                n_hio=n_hio, n_raar=n_raar, n_er=n_er, sw_threshold=sw_threshold,
             )
         return auto_result
 
@@ -643,7 +673,7 @@ def ensemble_infer(
             return refined_infer(
                 diffraction, autophase_model,
                 base_channels=base_channels_autophase,
-                n_hio=n_hio, n_raar=n_raar, n_er=n_er,
+                n_hio=n_hio, n_raar=n_raar, n_er=n_er, sw_threshold=sw_threshold,
             )
         return auto_result
 
@@ -652,7 +682,7 @@ def ensemble_infer(
             # Use supervised result as init for refinement
             return _refine_from_result(
                 sup_result, diffraction,
-                n_hio=n_hio, n_raar=n_raar, n_er=n_er,
+                n_hio=n_hio, n_raar=n_raar, n_er=n_er, sw_threshold=sw_threshold,
             )
         return sup_result
 
@@ -721,7 +751,7 @@ def ensemble_infer(
         if refine:
             return _refine_from_result(
                 best_result, diffraction,
-                n_hio=n_hio, n_raar=n_raar, n_er=n_er,
+                n_hio=n_hio, n_raar=n_raar, n_er=n_er, sw_threshold=sw_threshold,
             )
         return best_result
 
@@ -741,13 +771,14 @@ def ensemble_infer(
     # Refine the combined result
     return _refine_from_result(
         combined_result, diffraction,
-        n_hio=n_hio, n_raar=n_raar, n_er=n_er,
+        n_hio=n_hio, n_raar=n_raar, n_er=n_er, sw_threshold=sw_threshold,
     )
 
 
-def _refine_from_result(seed_result, diffraction, n_hio=50, n_raar=50, n_er=20):
+def _refine_from_result(seed_result, diffraction, n_hio=50, n_raar=50, n_er=20, sw_threshold=None):
     """Helper: refine an existing AutoPhaseResult with HIO/RAAR/ER."""
     from cdi_st.nn_phase_retrieval import run_phase_retrieval
+    sw_threshold = SW_THRESHOLD if sw_threshold is None else sw_threshold
     amplitude = np.sqrt(np.maximum(diffraction, 0)).astype(np.float32)
 
     refined = run_phase_retrieval(
@@ -761,8 +792,8 @@ def _refine_from_result(seed_result, diffraction, n_hio=50, n_raar=50, n_er=20):
         algorithm='hybrid',
         use_shrink_wrap=True,
         shrink_wrap_interval=10,
-        shrink_wrap_threshold=0.10,
-        shrink_wrap_sigma=2.0,
+        shrink_wrap_threshold=sw_threshold,
+        shrink_wrap_sigma=SW_SIGMA,
         max_support_fraction=0.20,
     )
 

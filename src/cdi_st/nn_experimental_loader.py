@@ -68,6 +68,24 @@ def _is_compression_plugin_error(err: Exception) -> bool:
     )
 
 
+def read_flat(path):
+    # .npz or a CDI-St simulation .h5; None for other HDF5 layouts
+    p = Path(path); e = p.suffix.lower()
+    if e == '.npz':
+        return dict(np.load(p, allow_pickle=False))
+    if e not in ('.h5', '.hdf5'):
+        return None
+    import h5py
+    with h5py.File(p, 'r') as f:
+        ds = lambda k: k in f and isinstance(f[k], h5py.Dataset)
+        if not (ds('diffraction_volume') or (ds('diffraction') and ds('phase_true'))):
+            return None
+        d = {k: f[k][()] for k in f if isinstance(f[k], h5py.Dataset)}
+        for k, v in f.attrs.items():
+            d[k] = v.decode() if isinstance(v, bytes) else v
+    return d
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # HDF5 structure discovery
 # ═══════════════════════════════════════════════════════════════════════════════

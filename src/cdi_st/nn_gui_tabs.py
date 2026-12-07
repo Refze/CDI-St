@@ -155,6 +155,10 @@ def _load_diffraction(path):
         raise KeyError(f"no diffraction array in {path}; keys={list(z.keys())}")
     if e in ('.h5', '.hdf5', '.cxi', '.nxs'):
         import h5py
+        from cdi_st.nn_experimental_loader import read_flat
+        z = read_flat(path) if e in ('.h5', '.hdf5') else None
+        if z is not None:
+            return np.asarray(z.get('diffraction_volume', z.get('diffraction')), np.float32)
         with h5py.File(path, 'r') as f:
             hit = []
             f.visit(lambda n: hit.append(n))
@@ -677,14 +681,77 @@ def _crop_pad(a, shape):
     return out
 
 
+def _align_to_truth(obj, sup, ph_t, sup_t):
+    # twin of rho(r) is conj(rho(-r)), r = 0 at index n//2
+    st = np.asarray(sup_t) > 0.5
+    fs = np.conj(np.fft.fftn(st.astype(np.float32)))
+    best = None
+    for twin in (False, True):
+        o, s = obj, np.asarray(sup, np.float32)
+        if twin:
+            r1 = tuple(1 - n % 2 for n in o.shape)
+            o = np.roll(np.conj(np.flip(o)), r1, axis=(0, 1, 2)); s = np.roll(np.flip(s), r1, axis=(0, 1, 2))
+        cc = np.fft.ifftn(np.fft.fftn(np.abs(o)) * fs).real
+        k = np.unravel_index(int(np.argmax(cc)), cc.shape)
+        k = tuple(int(x) - n if x > n // 2 else int(x) for x, n in zip(k, o.shape))
+        o = np.roll(o, tuple(-x for x in k), axis=(0, 1, 2)); s = np.roll(s, tuple(-x for x in k), axis=(0, 1, 2))
+        m = st & (s > 0.5)
+        if m.sum() < 10:
+            err = np.inf
+        else:
+            z = o[m] * np.exp(-1j * ph_t[m])
+            err = 1 - abs(z.sum()) / max(float(np.abs(z).sum()), 1e-30)
+        if best is None or err < best[0] - 1e-3:
+            best = (err, o, s, twin, k)
+    return best[1:]
+
+
+def _estimate_os(I, t=0.02):
+    # the autocorrelation spans twice the object; normalised away from the origin (background)
+    I = np.maximum(np.asarray(I, np.float64), 0)
+    w = 1.
+    for ax, n in enumerate(I.shape):
+        sh = [1] * I.ndim; sh[ax] = n; w = w * np.hanning(n).reshape(sh)
+    ac = np.abs(np.fft.fftshift(np.fft.ifftn(I * w)))
+    out = []
+    for ax, n in enumerate(I.shape):
+        pr = ac.max(axis=tuple(a for a in range(I.ndim) if a != ax))
+        far = np.abs(np.arange(n) - n // 2) > 2
+        pr = pr / max(float(pr[far].max()), 1e-30)
+        idx = np.nonzero(pr > t)[0]
+        out.append(n / max((idx.max() - idx.min() + 1) / 2., 1.) if idx.size else np.nan)
+    return np.array(out)
+
+
+def _q_resample(diff, M, f):
+    # oversampling becomes OS*f, real-space voxel scales by n*f/M
+    from scipy.ndimage import zoom
+    a = np.asarray(diff, np.float32)
+    if abs(f - 1) > 1e-3:
+        a = np.maximum(zoom(a, f, order=1, grid_mode=True, mode='grid-constant'), 0)
+    n1 = np.array(a.shape)
+    return _crop_pad(a, (M,) * a.ndim), n1
+
+
+def _truth_resample(a, n1, M):
+    a = np.asarray(a); idx, ok = [], []
+    for n, m1 in zip(a.shape, n1):
+        i = np.rint(n // 2 + (np.arange(M) - M // 2) * m1 / M).astype(int)
+        ok.append((i >= 0) & (i < n)); idx.append(np.clip(i, 0, n - 1))
+    v = ok[0][:, None, None] & ok[1][None, :, None] & ok[2][None, None, :]
+    return (a[np.ix_(*idx)] * v).astype(np.float32)
+
+
 def _read_geometry(path):
     # sampling geometry stored with the input: A (nm per index, sheared basis) for
     # experimental data, G (1/A) in the frame of the array axes
     out = {}
     try:
-        if not str(path).lower().endswith('.npz'): return out
-        d = np.load(path, allow_pickle=False)
+        from cdi_st.nn_experimental_loader import read_flat
+        d = read_flat(path)
+        if d is None: return out
         if 'A_nm' in d: out['A_nm'] = np.asarray(d['A_nm'], float)
+        if 'oversampling' in d: out['OS'] = float(np.asarray(d['oversampling']).ravel()[0])
         for k in ('q_bragg_inv_A', 'G_vector'):
             if k in d:
                 out['G'] = np.asarray(d[k], float).ravel()[:3]; break
@@ -716,9 +783,11 @@ class ReconstructionWorker(QThread):
     def _ckpt_grid(self, p):
         import torch as _torch
         try:
+            from cdi_st.nn_autophase_infer import checkpoint_grid, checkpoint_channels
             m = _torch.load(p['model_path'], map_location='cpu', weights_only=False)
-            g = m.get('grid_size', None)
-            if g: self.log.emit(f"Model trained at grid {g}\u00b3, base_channels={m.get('base_channels')}")
+            g = checkpoint_grid(p['model_path'], m)
+            if g: self.log.emit(f"Model trained at grid {g}\u00b3, base_channels={checkpoint_channels(m)}")
+            else: self.log.emit("Model training grid unknown: the volume is used as loaded")
             del m
             return g
         except Exception:
@@ -761,20 +830,32 @@ class ReconstructionWorker(QThread):
 
             geom = _read_geometry(p['input_path'])
             if model_grid and N_in != model_grid:
-                self.log.emit(
-                    f"Input volume is {N_in}\u00b3, model expects {model_grid}\u00b3, "
-                    f"resampling to match"
-                )
-                from scipy.ndimage import zoom
-                factor = model_grid / N_in
-                # same q range on N*factor points: the voxel 2pi/(N dq) is unchanged, the
-                # field of view and oversampling scale by factor, so truth is cropped, not zoomed
-                diffraction = zoom(diffraction, factor, order=1, grid_mode=True, mode='grid-constant')
+                M = int(model_grid); n0 = np.array(diffraction.shape); n = float(n0.max())
+                os_in = geom.get('OS'); src = 'file'
+                if not os_in:
+                    e = _estimate_os(diffraction); src = 'autocorrelation'
+                    os_in = float(np.min(e)) if np.isfinite(e).all() and 1.5 <= np.min(e) <= n0.min() / 4 else None
+                # model trained at oversampling 3 to 7
+                f = float(np.clip(5.0 / os_in, min(M / n, 1.0), max(M / n, 1.0))) if os_in else M / n
+                diffraction, n1 = _q_resample(diffraction, M, f)
+                sc = n1 / M
+                if voxel_nm is not None:
+                    voxel_nm = (np.broadcast_to(np.asarray(voxel_nm, np.float32), (3,)) * sc).astype(np.float32)
+                if geom.get('A_nm') is not None:
+                    geom['A_nm'] = np.asarray(geom['A_nm'], float) * sc[None, :]
                 if truth is not None:
-                    truth['phase_true'] = _crop_pad(truth['phase_true'], diffraction.shape)
-                    truth['support'] = _crop_pad(truth['support'].astype(np.float32), diffraction.shape)
-                self.log.emit(f"Resampled volume: {diffraction.shape} (voxel size unchanged, "
-                              f"oversampling x{factor:.2f})")
+                    if abs(f - 1) < 1e-3 and np.all(n0 >= M):
+                        o_t = truth['support'] * np.exp(1j * truth['phase_true'])
+                        F_t = _crop_pad(np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(o_t))), (M,) * 3)
+                        truth['object_bl'] = np.fft.fftshift(np.fft.ifftn(np.fft.ifftshift(F_t))).astype(np.complex64)
+                    else:
+                        truth.pop('object_bl', None)
+                    truth['phase_true'] = _truth_resample(truth['phase_true'], n1, M)
+                    truth['support'] = (_truth_resample(truth['support'], n1, M) > 0.5).astype(np.float32)
+                ost = f"oversampling {os_in:.2f} ({src}) -> {os_in * f:.2f}" if os_in else "oversampling unknown"
+                self.log.emit(f"Input {tuple(int(x) for x in n0)}, model grid {M}\u00b3: "
+                              + ("central q-box crop" if abs(f - 1) < 1e-3 else f"q rescaled x{1 / f:.2f} then central box")
+                              + f", {ost}, voxel x{float(np.mean(sc)):.2f}")
             else:
                 self.log.emit(f"Volume: {diffraction.shape}  max={diffraction.max():.2e}")
 
@@ -790,7 +871,7 @@ class ReconstructionWorker(QThread):
                     if i % 5 == 0: self.progress.emit(15 + int(70 * i / tot))
                     if i % 25 == 0:
                         self.log.emit(f"{algo} {i}/{tot}  chi2={err:.3e}  support={sf*100:.1f}%")
-                rho, sup, errs = _rc.retrieve(diffraction, recipe=rec, cb=_cb)
+                rho, sup, errs = _rc.retrieve(diffraction, recipe=rec, cb=_cb, sw_thr=p.get('sw_threshold') or 0.2)
                 fitted = rho   # R is judged before ramp removal, which shifts |F| in q
                 rho = _rc.remove_ramp(rho, sup)
                 result = _ClassicalResult(rho, sup, errs, f'classical {rec} (no NN)', time.time() - t0)
@@ -812,6 +893,7 @@ class ReconstructionWorker(QThread):
                     base_channels=p.get('base_channels', 32),
                     n_raar=p['n_raar'], n_er=p['n_er'], n_hio=n_hio,
                     support_threshold=p.get('support_threshold', 0.05),
+                    sw_threshold=p.get('sw_threshold'),
                 )
             elif mode in ('ensemble', 'ensemble+refine'):
                 m2 = p.get('model_path2')
@@ -829,6 +911,7 @@ class ReconstructionWorker(QThread):
                     n_hio=p.get('n_hio', 50),
                     n_raar=p['n_raar'],
                     n_er=p['n_er'],
+                    sw_threshold=p.get('sw_threshold'),
                 )
             else:
                 raise RuntimeError(f"Unknown mode: {mode}")
@@ -852,6 +935,8 @@ class ReconstructionWorker(QThread):
             if truth is not None:
                 out['phase_true'] = truth['phase_true']
                 out['support_true'] = truth['support']
+                if truth.get('object_bl') is not None and np.shape(truth['object_bl']) == np.shape(truth['phase_true']):
+                    out['object_bandlimited'] = truth['object_bl']
             if geom.get('G') is not None:
                 out['G_vector'] = geom['G']
             if geom.get('A_nm') is not None:
@@ -2249,6 +2334,19 @@ class T5(QWidget):
             "Tightens the final solution. 20-50 typical."
         )
         pr.addWidget(self.er_spin)
+        pr.addWidget(QLabel("SW:"))
+        self.sw_spin = QDoubleSpinBox()
+        self.sw_spin.setRange(0.05, 0.5)
+        self.sw_spin.setSingleStep(0.01)
+        self.sw_spin.setDecimals(2)
+        self.sw_spin.setValue(0.20)
+        self.sw_spin.setToolTip(
+            "Shrink-wrap threshold: the support is redrawn every 10 HIO/RAAR iterations as the\n"
+            "region where the blurred amplitude (Gaussian width 2 -> 1 voxel) exceeds this\n"
+            "fraction of its maximum. 0.2 is the usual value; lower values give a looser support,\n"
+            "which lowers R without improving the object."
+        )
+        pr.addWidget(self.sw_spin)
         pr.addWidget(QLabel("Ch:"))
         self.ch_spin = QSpinBox()
         self.ch_spin.setRange(8, 128)
@@ -3262,6 +3360,7 @@ class T5(QWidget):
             'n_raar': self.raar_spin.value(),
             'n_er': self.er_spin.value(),
             'n_hio': self.hio_spin.value(),
+            'sw_threshold': self.sw_spin.value(),
             'base_channels': self.ch_spin.value(),
             'support_threshold': 0.05,
         }
@@ -3355,7 +3454,9 @@ class T5(QWidget):
         w = amp * sup_mask
         if not (np.nan_to_num(w) > 0).any(): w = amp
         cx, cy, cz = _com(w)
-        f3, f3_lab, f3_signed = _third_field(r, amp, phase, sup_mask)
+        import cdi_st.strain as _st
+        pmask = _st.particle_mask(np.nan_to_num(amp), sup_mask)
+        f3, f3_lab, f3_signed = _third_field(r, amp, phase, pmask)
 
         with matplotlib.rc_context(MPL_DARK):
             fig = self.figs[1]
@@ -3403,11 +3504,11 @@ class T5(QWidget):
                     fig.colorbar(im, cax=cax[0])
                     cax[0].tick_params(labelsize=7, colors='#8b949e')
 
-            # Row 1: phase (masked to support, full [-π, π] range)
+            # Row 1: phase (masked to the particle, full [-π, π] range)
             for col, (name, getter) in enumerate(slicers):
                 ax = axes[1, col]
                 ax.set_facecolor('#000005')
-                sup_sl = getter(support) > 0.5
+                sup_sl = getter(pmask)
                 sl = getter(phase) * sup_sl
                 im = ax.imshow(sl, cmap='twilight', vmin=-np.pi, vmax=np.pi,
                                origin='lower', aspect='equal')
@@ -3421,7 +3522,7 @@ class T5(QWidget):
 
             # Row 2: signed strain along G when G and the voxel size are known, else |grad phi|;
             # both from the 3D field, so the out-of-plane derivative is included
-            v3 = f3[sup_mask]
+            v3 = f3[pmask]
             m3 = float(np.percentile(np.abs(v3[v3 != 0]), 99)) if (v3 != 0).sum() > 10 else 1.0
             for col, (name, getter) in enumerate(slicers):
                 ax = axes[2, col]
@@ -3500,45 +3601,64 @@ class T5(QWidget):
             fig = self.figs[3]
             fig.clear()
 
+            obj = r.get('object_3d')
+            msg = None
             if 'phase_true' not in r:
+                msg = ('No ground truth in this file\n\n'
+                       'Simulations exported from CDI-St 0.4.2 or later carry the true\n'
+                       'phase and support. Experimental data and older exports do not:\n'
+                       'check the diffraction fit in the Bragg Peak tab instead.')
+            elif obj is None or np.shape(obj) != np.shape(r['phase_true']):
+                msg = ('Ground truth and reconstruction are on different grids\n\n'
+                       f"truth {np.shape(r['phase_true'])}, reconstruction {np.shape(obj)}")
+            if msg:
                 ax = fig.add_subplot(111)
                 ax.set_facecolor('#000005')
-                ax.text(0.5, 0.5,
-                        'No ground truth available\n\n'
-                        'This is experimental data: ground truth\n'
-                        'phase is unknown. Check diffraction match\n'
-                        'in the Bragg Peak tab instead.',
-                        ha='center', va='center', fontsize=12, color='#8b949e',
+                ax.text(0.5, 0.5, msg, ha='center', va='center', fontsize=12, color='#8b949e',
                         transform=ax.transAxes)
+                ax.axis('off')
                 ax.set_title('Ground truth comparison', fontsize=11, color='#4f98a3')
                 self.canvases[3].draw()
                 return
 
-            support = r['support']
-            phase_recon = self._remove_phase_offset(r['phase'], support)
-            sup_true = r.get('support_true', support)
-            phase_true = self._remove_phase_offset(r['phase_true'], sup_true)
+            sup_true = np.asarray(r.get('support_true', r['support'])) > 0.5
+            phase_true = self._remove_phase_offset(np.asarray(r['phase_true']), sup_true)
+            amp_true = sup_true.astype(np.float32)
+            bl = r.get('object_bandlimited')
+            if bl is not None:
+                # the reference the data can deliver: the true object seen through the measured q-box
+                bl = np.asarray(bl); ab = np.abs(bl)
+                amp_true = ab / max(float(np.percentile(ab[sup_true], 95)) if sup_true.any() else float(ab.max()), 1e-30)
+                sup_true = amp_true > 0.5
+                phase_true = self._remove_phase_offset(np.angle(bl), sup_true)
+            o, support, twin, shift = _align_to_truth(np.asarray(obj), np.asarray(r['support']),
+                                                       phase_true, sup_true)
+            support = support > 0.5
+            amp = np.abs(o)
+            a_ref = float(np.percentile(amp[support], 95)) if support.any() else float(amp.max())
+            amp = amp / max(a_ref, 1e-30)
+            shape = support & (amp > 0.5)
+            common = shape & sup_true
+            ref = common if common.sum() > 10 else sup_true
+            off = np.angle(np.sum(o[ref] * np.exp(-1j * phase_true[ref])))
+            phase_recon = np.angle(o * np.exp(-1j * off))
 
-            N = phase_recon.shape[0]
-            # Slice through the COM of the reconstruction (not the geometric
-            # center). Same reasoning as in _draw_density_phase.
-            w = r['amplitude'] * (support > 0.5)
-            if not (np.nan_to_num(w) > 0).any(): w = r['amplitude']
-            c = _com(w)[2]
+            c = _com(amp * support if support.any() else amp)[2]
             kw = dict(cmap='twilight', vmin=-np.pi, vmax=np.pi,
                       origin='lower', aspect='equal')
 
             axes = fig.subplots(2, 3)
-            fig.suptitle('Reconstruction vs Ground Truth', fontsize=11, color='#4f98a3')
+            fig.suptitle('Reconstruction vs Ground Truth' + (' at the resolution of the data' if bl is not None else ''),
+                         fontsize=11, color='#4f98a3')
 
             # Row 0: phase comparison
-            pt = phase_true[:, :, c] * (sup_true[:, :, c] > 0.5)
-            pr = phase_recon[:, :, c] * (support[:, :, c] > 0.5)
-            common = (support[:, :, c] > 0.5) & (sup_true[:, :, c] > 0.5)
-            pe = np.angle(np.exp(1j * (phase_recon[:, :, c] - phase_true[:, :, c]))) * common
+            pt = phase_true[:, :, c] * sup_true[:, :, c]
+            pr = phase_recon[:, :, c] * shape[:, :, c]
+            pe = np.angle(np.exp(1j * (phase_recon[:, :, c] - phase_true[:, :, c]))) * common[:, :, c]
 
             for ax, data, title in zip(axes[0], [pt, pr, pe],
-                                        ['Ground truth φ', 'Reconstructed φ', 'Phase error']):
+                                        ['Ground truth φ', 'Reconstructed φ' + (' (twin)' if twin else ''),
+                                         'Phase error']):
                 ax.set_facecolor('#000005')
                 im = ax.imshow(data, **kw)
                 ax.set_title(title, fontsize=9, color='#e6edf3')
@@ -3548,34 +3668,39 @@ class T5(QWidget):
             cb.set_ticklabels(['-π', '0', 'π'])
 
             # Row 1: amplitude comparison
-            amp_true_sl = sup_true[:, :, c].astype(np.float32)
-            amp_recon_sl = r['amplitude'][:, :, c]
+            amp_true_sl = amp_true[:, :, c]
+            amp_recon_sl = amp[:, :, c]
             amp_diff = np.abs(amp_recon_sl - amp_true_sl)
-            vmax_a = max(amp_true_sl.max(), amp_recon_sl.max(), 1e-6)
-            kw_a = dict(cmap='hot', vmin=0, vmax=vmax_a, origin='lower', aspect='equal')
+            kw_a = dict(cmap='hot', vmin=0, vmax=1.2, origin='lower', aspect='equal')
 
             for ax, data, title in zip(axes[1], [amp_true_sl, amp_recon_sl, amp_diff],
-                                        ['Support (truth)', 'Reconstructed |ρ|', '|ρ| difference']):
+                                        ['|ρ| truth (norm.)' if bl is not None else 'Support (truth)',
+                                         'Reconstructed |ρ| (norm.)', '|ρ| difference']):
                 ax.set_facecolor('#000005')
                 ax.imshow(data, **kw_a)
                 ax.set_title(title, fontsize=9, color='#e6edf3')
                 ax.tick_params(labelsize=6)
 
             # Metrics
-            mask3d = (support > 0.5) & (sup_true > 0.5)
-            if mask3d.sum() > 10:
+            iou = float(common.sum() / max((shape | sup_true).sum(), 1))
+            note = f"shape IoU = {iou:.2f}" + ("    twin image" if twin else "") + \
+                   (f"    shift {tuple(shift)} vx" if any(shift) else "")
+            if common.sum() > 10:
                 perr = np.angle(np.exp(1j * (phase_recon - phase_true)))
-                rmse = np.sqrt(np.mean(perr[mask3d]**2))
-                pt_vals = phase_true[mask3d]
+                rmse = np.sqrt(np.mean(perr[common]**2))
+                pt_vals = phase_true[common]
                 if pt_vals.std() > 1e-6:
-                    corr = np.corrcoef(phase_recon[mask3d], pt_vals)[0, 1]
+                    corr = np.corrcoef(phase_recon[common], pt_vals)[0, 1]
                     fig.text(0.5, 0.01,
-                             f'Phase RMSE = {rmse:.3f} rad    Correlation = {corr:.3f}',
+                             f'Phase RMSE = {rmse:.3f} rad    Correlation = {corr:.3f}    {note}',
                              ha='center', fontsize=10, color='#3fb950')
                 else:
                     fig.text(0.5, 0.01,
-                             f'Phase RMSE = {rmse:.3f} rad    (constant GT phase, no strain)',
+                             f'Phase RMSE = {rmse:.3f} rad    (constant GT phase, no strain)    {note}',
                              ha='center', fontsize=10, color='#f0883e')
+            else:
+                fig.text(0.5, 0.01, f'Reconstruction and truth do not overlap    {note}',
+                         ha='center', fontsize=10, color='#f85149')
 
         self.canvases[3].draw()
 

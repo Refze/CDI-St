@@ -22,12 +22,21 @@ def phase_gradient(psi, sup, spacing=(1.0, 1.0, 1.0)):
     return g, ok
 
 
-def strain_along_G(psi, sup, spacing_A, G):
+def particle_mask(psi, sup, frac=0.3):
+    # support voxels whose |rho| reaches frac of its 99th percentile: the rim's phase is noise
+    a = np.abs(np.asarray(psi))
+    sup = np.asarray(sup) > 0.5
+    if not frac or not sup.any(): return sup
+    return sup & (a >= frac * float(np.percentile(a[sup], 99)))
+
+
+def strain_along_G(psi, sup, spacing_A, G, amp_frac=0.3):
     # signed strain component along G: eps = d(u.G/|G|)/ds with phi = PHASE_SIGN*G.u,
     # so eps = (1/(PHASE_SIGN*|G|)) dphi/ds; spacing in A, G in 1/A, same frame as the axes
     G = np.asarray(G, float)
     Gn = float(np.linalg.norm(G))
     if Gn <= 0: raise ValueError("G must be non-zero")
+    sup = particle_mask(psi, sup, amp_frac)
     g, ok = phase_gradient(psi, sup, spacing_A)
     d = sum(float(G[i] / Gn) * g[i] for i in range(3))
     eps = (d / (PHASE_SIGN * Gn)).astype(np.float32)

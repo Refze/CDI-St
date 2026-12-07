@@ -1,12 +1,22 @@
 # Changelog
 
+## [0.4.2] - 2026-12-07
+
+### Fixed
+
+- Simulation export 64³ q-box around the Bragg peak (128³ or the full grid on request).
+- the ground-truth comparison now works for simulations.
+- Strain and dislocation colour each atom by its local strain, which peaks at the defect core.
+- Refinement after AutoPhase_NN: shrink-wrap threshold 0.2 with a Gaussian width going from 2 to 1 voxel (was 0.10 and 2), adjustable in the Reconstruction tab.
+- Strain and phase maps use the particle (|ρ|) instead of the whole support.
+
 ## [0.4.1] - 2026-12-04
 
 ### Fixed
 
 - ID01 SPEC/EDF conversion failed when the detector was set to auto or Eiger: the frame size is now read from the EDF files.
-- The 3D Bragg peak view draws about four times faster at the default grid, and its loading screen closes as soon as the peak is drawn.
-- Dead time and exposure time update the 2D slices; the count rate and the loss at the peak are shown.
+- The 3D Bragg peak view draws faster at the default grid.
+- Dead time and exposure time update the 2D slices.
 - With live preview on, the 3D viewer follows the clip plane, and the other sliders, while they are dragged.
 
 ### Added

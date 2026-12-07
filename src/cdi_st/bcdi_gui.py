@@ -143,8 +143,11 @@ class T1(QWidget):
         sf.addRow(self.fac_lbl,fr);self.sl=QLabel();self.sl.setStyleSheet("color:#8b949e;font-size:9pt");sf.addRow(self.sl);ll.addWidget(sb)
         vb=QGroupBox("Visualization");vv=QHBoxLayout(vb);vv.setSpacing(10)
         self.bc=QCheckBox("Bonds");self.bc.setToolTip("Draw a line between neighbouring atoms. Clear for small cells, slow above ~80k atoms.")
-        self.stc=QCheckBox("Strain");self.stc.setToolTip("Colour every atom by how far it sits from its ideal lattice site (inferno scale).")
-        self.dvc=QCheckBox("Dislocation");self.dvc.setToolTip("Dim the undisturbed lattice and colour only the displaced atoms, so the defect stands out.")
+        self.stc=QCheckBox("Strain");self.stc.setToolTip("Colour every atom by its local strain: RMS change of its nearest-neighbour distances\n"
+            "against the ideal lattice. The panel can hide weakly strained atoms or colour by displacement |u|.")
+        self.dvc=QCheckBox("Dislocation");self.dvc.setToolTip("Show the whole crystal with the dislocation line drawn and the atoms around it\n"
+            "coloured by local strain. The panel sets the core radius, the crystal opacity and a\n"
+            "section plane through the line to look inside.")
         for w in (self.bc,self.stc,self.dvc): vv.addWidget(w)
         vv.addStretch();ll.addWidget(vb)
         # Dislocation: line + loop tabs
@@ -482,6 +485,11 @@ class T3(QWidget):
         sp.addWidget(rp);sp.setSizes([600,500]);root.addWidget(sp,1)
         # Export button at bottom
         eb=QHBoxLayout();eb.addStretch()
+        eb.addWidget(QLabel("Export grid:"));self.exp_n=QComboBox();self.exp_n.addItems(["64\u00b3 (NN model grid)","128\u00b3","full simulation grid"])
+        self.exp_n.setToolTip("Central q-box around the Bragg peak written to the file.\n"
+            "Cropping keeps the q step and the oversampling; the real-space voxel grows to size*OS/grid.\n"
+            "64\u00b3 matches the shipped networks and keeps files near 1 MB.")
+        eb.addWidget(self.exp_n);eb.addSpacing(8)
         self.exp_btn=QPushButton("Export measurement (.npz / .h5)");self.exp_btn.setEnabled(False)
         self.exp_btn.setStyleSheet("background:#1f6feb;padding:8px 20px;min-height:28px");self.exp_btn.clicked.connect(self._export);eb.addWidget(self.exp_btn)
         eb.addStretch();root.addLayout(eb)
@@ -510,8 +518,19 @@ class T3(QWidget):
         path,_=QFileDialog.getSaveFileName(self,"Export measurement","bcdi_measurement","NumPy (*.npz);;HDF5 (*.h5)")
         if not path: return
         try:
-            self._c.Q_FRAME='det' if self.frame.currentIndex()==1 else 'lab'
-            export_measurement(self._s,self._r,self._c,path,self._gn());QMessageBox.information(self,"Exported",f"Saved to {path}")
+            n=(64,128,None)[self.exp_n.currentIndex()];N=self._s.diff_volume.shape[0];M=N if not n or n>=N else n
+            export_measurement(self._s,self._r,self._c,path,self._gn(),size=M)
+            v=self._c.particle_size_angstrom*self._c.TARGET_OVERSAMPLING/M/10.
+            box=f"full {N}\u00b3 simulation grid" if M==N else f"{M}\u00b3 q-box around the Bragg peak (simulated on {N}\u00b3)"
+            msg=(f"Saved to {path}\n\n{box}, oversampling "
+                 f"{self._c.TARGET_OVERSAMPLING:g}, voxel {v[0]:.2f} x {v[1]:.2f} x {v[2]:.2f} nm, "
+                 f"{os.path.getsize(path)/1e6:.2f} MB, with the true phase and support for comparison.")
+            nv=M/self._c.TARGET_OVERSAMPLING
+            if nv<10: msg+=(f"\n\nThe particle spans only {nv:.0f} voxels across: its edges and a dislocation core are "
+                            "finer than the voxel, so no reconstruction can show them. Lower the oversampling towards 5 "
+                            "or export a larger grid to keep more of q.")
+            if self.frame.currentIndex()==1: msg+="\n\nThe file holds the orthogonal lab-frame volume; the detector frame is a display option."
+            QMessageBox.information(self,"Exported",msg)
         except Exception as e: QMessageBox.critical(self,"Export Error",str(e))
     def display(self,sim,refl,cfg): self._s=sim;self._r=refl;self._c=cfg;self.rb.setEnabled(True);self.exp_btn.setEnabled(True);self._di(sim,refl,cfg,self._gn())
     def _di(self,sim,refl,cfg,no):
@@ -920,10 +939,23 @@ def _excepthook(t,v,tb):
         m=QMessageBox(QMessageBox.Icon.Critical,"CDI-ST error",f"{t.__name__}: {v}");m.setDetailedText(txt);m.exec()
     except Exception: pass
 
+def _web_downloads(app):
+    if not _HAS_WEB: return
+    from PyQt6.QtWebEngineCore import QWebEngineProfile
+    st=QSettings("CDI-ST","CDI-ST")
+    def _dl(req):
+        name=req.downloadFileName() or "cdi_st_view.png";ext=os.path.splitext(name)[1].lower()
+        flt={'.png':"PNG image (*.png)",'.svg':"SVG image (*.svg)",'.jpeg':"JPEG image (*.jpeg *.jpg)",'.jpg':"JPEG image (*.jpeg *.jpg)",'.webp':"WebP image (*.webp)"}.get(ext,"All files (*)")
+        d=st.value("image_dir",os.path.expanduser("~"))
+        path,_=QFileDialog.getSaveFileName(app.activeWindow(),"Save image",os.path.join(d,name),flt)
+        if not path: req.cancel();return
+        st.setValue("image_dir",os.path.dirname(path))
+        req.setDownloadDirectory(os.path.dirname(path));req.setDownloadFileName(os.path.basename(path));req.accept()
+    app._cdi_dl=_dl;QWebEngineProfile.defaultProfile().downloadRequested.connect(_dl)
 def main():
     sys.excepthook=_excepthook
     app=QApplication(sys.argv);app.setStyle("Fusion")
-    app.installEventFilter(_NoWheel(app))
+    app.installEventFilter(_NoWheel(app));_web_downloads(app)
     _th.set_light(QSettings("CDI-ST","CDI-ST").value("theme","dark")=="light")
     _th.install(app);_th.apply(app,QSS)
     sp=CDIStSplash();sp.show();app.processEvents()

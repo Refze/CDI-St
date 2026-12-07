@@ -132,7 +132,7 @@ def run_phase_retrieval(
     use_shrink_wrap: bool = False,
     shrink_wrap_interval: int = 50,
     shrink_wrap_threshold: float = 0.10,
-    shrink_wrap_sigma: float = 2.0,
+    shrink_wrap_sigma=2.0,
     max_support_fraction: float = 0.30,
     algorithm: str = 'hybrid',
     progress_cb=None,
@@ -205,18 +205,19 @@ def run_phase_retrieval(
         raise ValueError(f"Unknown algorithm: {algorithm}")
 
     total_iter = max(len(schedule), 1)
+    n_sw = sum(m != 'er' for m in schedule)
 
     for i, mode in enumerate(schedule):
         # Fourier modulus projection: g'_n = P_M(g_n)
         obj_mod = _modulus_projection(obj, measured_amplitude)
 
-        # Compute error from the modulus-projected iterate
-        F_current = _fft3(obj)
+        # R of the support-constrained estimate (HIO/RAAR iterates are non-zero outside it)
+        F_current = _fft3(obj * (support > 0.5))
         r = _r_factor(measured_amplitude, np.abs(F_current))
         errors.append(r)
 
-        # Track best
-        if r < best_r:
+        # best of the ER stage: an earlier, looser support fits with a lower R and a worse object
+        if r < best_r and (mode == 'er' or 'er' not in schedule):
             best_r = r
             best_obj = obj.copy()
             best_support = support.copy()
@@ -234,10 +235,11 @@ def run_phase_retrieval(
                 and (i + 1) % shrink_wrap_interval == 0
                 and i > 0
                 and mode != 'er'):
+            s0, s1 = (shrink_wrap_sigma, shrink_wrap_sigma) if np.isscalar(shrink_wrap_sigma) else shrink_wrap_sigma
             support = _shrink_wrap(
                 obj, support,
                 threshold=shrink_wrap_threshold,
-                sigma=shrink_wrap_sigma,
+                sigma=s0 + (s1 - s0) * i / max(n_sw - 1, 1),
                 max_support_fraction=max_support_fraction,
             )
 

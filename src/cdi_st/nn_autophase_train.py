@@ -161,8 +161,9 @@ def validate(model, physics, loss_fn, loader, device):
     return {k: v / max(n, 1) for k, v in running.items()}
 
 
-def save_ckpt(model, optimizer, scheduler, scaler, epoch, val_loss, path):
+def save_ckpt(model, optimizer, scheduler, scaler, epoch, val_loss, path, **meta):
     torch.save({
+        **meta,
         'epoch': epoch,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
@@ -303,7 +304,8 @@ def train(
         if val_losses['total'] < best_val:
             best_val = val_losses['total']
             save_ckpt(model, optimizer, scheduler, scaler,
-                     epoch + 1, best_val, out / 'best_model.pt')
+                     epoch + 1, best_val, out / 'best_model.pt',
+                     grid_size=grid_size, base_channels=base_channels)
             print(f"  ★ New best (val={best_val:.5f})")
             no_improve = 0
         else:
@@ -313,7 +315,8 @@ def train(
         if (epoch + 1) % 10 == 0:
             save_ckpt(model, optimizer, scheduler, scaler,
                      epoch + 1, val_losses['total'],
-                     out / f'ckpt_epoch{epoch+1}.pt')
+                     out / f'ckpt_epoch{epoch+1}.pt',
+                     grid_size=grid_size, base_channels=base_channels)
 
         if no_improve >= patience:
             print(f"\n  Early stopping.")
