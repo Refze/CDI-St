@@ -569,7 +569,7 @@ class T3(QWidget):
 
 # ======================= MAIN =======================
 class ReportsDialog(QWidget):
-    RECIPIENT = "saidisoufiane@hotmail.com"
+    RECIPIENT = bytes.fromhex("7361696469736f756669616e6540686f746d61696c2e636f6d").decode()
     def __init__(self,parent=None):
         super().__init__(parent,Qt.WindowType.Dialog)
         self.setWindowTitle("Reports & Suggestions");self.setFixedSize(480,360);self.setStyleSheet(QSS)

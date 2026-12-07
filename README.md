@@ -350,7 +350,7 @@ MIT, see [LICENSE](LICENSE).
 
 ## Author
 
-**Soufiane SAIDI** - saidisoufiane@hotmail.com
+**Soufiane SAIDI**
 
 We heavily encourage you to use the in-app **Reports & Suggestions** button to send any type of feedback.
 
