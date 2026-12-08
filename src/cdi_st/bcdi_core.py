@@ -342,7 +342,7 @@ class ReflectionCalculator:
             ft*=np.exp(-c.B_ISO.get(sp,0.)*stol**2);F+=ft*np.exp(1j*2*np.pi*(h*pos[0]+k*pos[1]+l*pos[2]))
         return F
     def _lp(self,tr):
-        P=self.config.POLARIZATION_FACTOR;tt=2.*tr;return(P*np.cos(tt)**2+(1.-P))/(np.sin(tr)**2*np.cos(tr)+1e-12)
+        P=self.config.POLARIZATION_FACTOR;tt=2.*tr;return(P*np.cos(tt)**2+(1.-P))/(np.sin(tt)+1e-12)
     def _fk(self,hkl,ops):
         eq=set()
         for m in ops: he=tuple(int(round(x)) for x in m@hkl);eq.add(he);eq.add(tuple(-x for x in he))
