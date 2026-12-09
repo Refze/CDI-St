@@ -206,12 +206,13 @@ class UnsupervisedBCDILoss(nn.Module):
 
         if self.tv_phase > 0 and phase is not None and shape_support is not None:
             # TV on phase, weighted by shape support (gradients only matter inside)
+            wrap = lambda a, b: torch.remainder(a - b + 1.0, 2.0) - 1.0
             w = (shape_support[:, :, :-1] * shape_support[:, :, 1:]).detach()
-            dx = ((phase[:, :, 1:] - phase[:, :, :-1]) ** 2 * w).mean()
+            dx = (wrap(phase[:, :, 1:], phase[:, :, :-1]) ** 2 * w).mean()
             w = (shape_support[:, :, :, :-1] * shape_support[:, :, :, 1:]).detach()
-            dy = ((phase[:, :, :, 1:] - phase[:, :, :, :-1]) ** 2 * w).mean()
+            dy = (wrap(phase[:, :, :, 1:], phase[:, :, :, :-1]) ** 2 * w).mean()
             w = (shape_support[:, :, :, :, :-1] * shape_support[:, :, :, :, 1:]).detach()
-            dz = ((phase[:, :, :, :, 1:] - phase[:, :, :, :, :-1]) ** 2 * w).mean()
+            dz = (wrap(phase[:, :, :, :, 1:], phase[:, :, :, :, :-1]) ** 2 * w).mean()
             tv = (dx + dy + dz) / 3.0
             total = total + self.tv_phase * tv
             result['tv_phase'] = tv

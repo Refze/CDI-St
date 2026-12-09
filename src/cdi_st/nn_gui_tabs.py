@@ -2394,7 +2394,8 @@ class T5(QWidget):
         self.canvases = []
         with matplotlib.rc_context(MPL_DARK):
             for tab_name, tooltip in fig_names:
-                fig = Figure(figsize=(10, 6), dpi=110, tight_layout=True)
+                # no layout engine: it reflowed every panel on each redraw, so zooming one moved the rest
+                fig = Figure(figsize=(10, 6), dpi=110)
                 canvas = FigureCanvas(fig)
                 canvas.setMinimumHeight(350)
 
@@ -3425,18 +3426,21 @@ class T5(QWidget):
         with matplotlib.rc_context(MPL_DARK):
             fig = self.figs[0]
             fig.clear()
-            axes = fig.subplots(1, 3)
+            gs = fig.add_gridspec(1, 3, wspace=0.45, left=0.05, right=0.93, top=0.86, bottom=0.10)
+            axes = [fig.add_subplot(gs[0, j]) for j in range(3)]
+            caxes = [ax.inset_axes([1.04, 0.0, 0.05, 1.0]) for ax in axes]
             fig.suptitle('Accumulated 2D Bragg peak projections', fontsize=11, color='#4f98a3')
             proj_xy = np.log10(diff.sum(axis=2).T + 1)
             proj_xz = np.log10(diff.sum(axis=1).T + 1)
             proj_yz = np.log10(diff.sum(axis=0).T + 1)
-            for ax, data, title in zip(axes, [proj_xy, proj_xz, proj_yz],
-                                        ['Σ along z (qx-qy)', 'Σ along y (qx-qz)', 'Σ along x (qy-qz)']):
+            for ax, cx_, data, title in zip(axes, caxes, [proj_xy, proj_xz, proj_yz],
+                                             ['Σ along z (qx-qy)', 'Σ along y (qx-qz)', 'Σ along x (qy-qz)']):
                 ax.set_facecolor('#000005')
                 im = ax.imshow(data, cmap='jet', origin='lower', aspect='equal')
                 ax.set_title(title, fontsize=9)
                 ax.tick_params(labelsize=7)
-                fig.colorbar(im, ax=ax, shrink=0.7)
+                fig.colorbar(im, cax=cx_)
+                cx_.tick_params(labelsize=7)
         self.canvases[0].draw()
 
     def _draw_density_phase(self, r):
@@ -3474,8 +3478,8 @@ class T5(QWidget):
                 3, 4,
                 width_ratios=[1.0, 1.0, 1.0, 0.05],
                 wspace=0.30,
-                hspace=0.40,
-                left=0.06, right=0.93, top=0.92, bottom=0.06,
+                hspace=0.45,
+                left=0.06, right=0.93, top=0.91, bottom=0.05,
             )
             axes = np.empty((3, 3), dtype=object)
             cax = [None, None, None]   # colorbar axes per row
@@ -3548,6 +3552,7 @@ class T5(QWidget):
             fig = self.figs[2]
             fig.clear()
             ax = fig.add_subplot(111)
+            fig.subplots_adjust(left=0.09, right=0.97, top=0.90, bottom=0.12)
             ax.set_facecolor('#000005')
 
             Rf = r.get('r_factor', errors[-1]); col = _FIT_COLOUR.get(r.get('fit'), '#3fb950')
@@ -3647,7 +3652,10 @@ class T5(QWidget):
             kw = dict(cmap='twilight', vmin=-np.pi, vmax=np.pi,
                       origin='lower', aspect='equal')
 
-            axes = fig.subplots(2, 3)
+            gs = fig.add_gridspec(2, 4, width_ratios=[1, 1, 1, 0.05], wspace=0.30, hspace=0.40,
+                                  left=0.06, right=0.93, top=0.88, bottom=0.12)
+            axes = np.array([[fig.add_subplot(gs[i, j]) for j in range(3)] for i in range(2)])
+            caxes = [fig.add_subplot(gs[i, 3]) for i in range(2)]
             fig.suptitle('Reconstruction vs Ground Truth' + (' at the resolution of the data' if bl is not None else ''),
                          fontsize=11, color='#4f98a3')
 
@@ -3663,7 +3671,7 @@ class T5(QWidget):
                 im = ax.imshow(data, **kw)
                 ax.set_title(title, fontsize=9, color='#e6edf3')
                 ax.tick_params(labelsize=6)
-            cb = fig.colorbar(im, ax=axes[0].tolist(), shrink=0.7)
+            cb = fig.colorbar(im, cax=caxes[0])
             cb.set_ticks([-np.pi, 0, np.pi])
             cb.set_ticklabels(['-π', '0', 'π'])
 
@@ -3677,9 +3685,10 @@ class T5(QWidget):
                                         ['|ρ| truth (norm.)' if bl is not None else 'Support (truth)',
                                          'Reconstructed |ρ| (norm.)', '|ρ| difference']):
                 ax.set_facecolor('#000005')
-                ax.imshow(data, **kw_a)
+                im_a = ax.imshow(data, **kw_a)
                 ax.set_title(title, fontsize=9, color='#e6edf3')
                 ax.tick_params(labelsize=6)
+            fig.colorbar(im_a, cax=caxes[1])
 
             # Metrics
             iou = float(common.sum() / max((shape | sup_true).sum(), 1))

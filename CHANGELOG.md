@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.4] - 2026-12-09
+
+### Fixed
+
+- The refinement after AutoPhase_NN uses the same R-factor as every other mode.
+- The final ER polish never returns a result worse than the best ER iterate.
+- Classical mode: the support is no longer redrawn during ER or on the last iteration.
+- AutoPhase_NN training: the phase-smoothness term is 2π-periodic, so phase wraps and dislocation branch cuts are no longer penalised.
+- Zooming one graph no longer moves or overlaps the others.
+
 ## [0.4.2] - 2026-12-07
 
 ### Fixed

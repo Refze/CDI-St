@@ -127,6 +127,10 @@ def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None
         rho = _Fi(amp * np.exp(2j * np.pi * rng.random(amp.shape))) * sup
     errs, it = [], 0
     s0, s1 = sw_sigma
+    # shrink-wrap in HIO/RAAR only (ER too if alone), never on the last iteration
+    n_sw = sum(n for a, n in steps if a != 'ER') or total
+    sw_er = n_sw == total
+    best = (np.inf, None, None)
     stop = False
     for algo, n in steps:
         for _ in range(n):
@@ -135,6 +139,7 @@ def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None
             if not np.isfinite(e):
                 stop = True; break
             errs.append(e)
+            if algo == 'ER' and e < best[0]: best = (e, rho.copy(), sup.copy())
             ph = np.exp(1j * np.angle(F))
             Fm = amp * ph if bad_mask is None else np.where(bad_mask, F, amp * ph)
             rp = _Fi(Fm)
@@ -148,8 +153,8 @@ def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None
             if not np.isfinite(rho).all():
                 rho = prev; stop = True; break
             it += 1
-            if sw_every and it % sw_every == 0:
-                sig = s0 + (s1 - s0) * (it / max(total, 1))
+            if sw_every and it % sw_every == 0 and it < total and (algo != 'ER' or sw_er):
+                sig = s0 + (s1 - s0) * min(it / max(n_sw, 1), 1.)
                 new = shrinkwrap(rho, sig, sw_thr)
                 # reject a degenerate or runaway support: unguarded, noisy data
                 # bloats the support until the algorithm just fits the noise
@@ -157,6 +162,8 @@ def retrieve(data, support=None, recipe='HIO:200,ER:50', beta=0.9, bad_mask=None
             if cb is not None: cb(it, algo, errs[-1], float(sup.mean()))
         if stop: break
 
+    if best[1] is not None and rfactor(_F(rho * sup), amp, w) > best[0]:
+        rho, sup = best[1], best[2]
     # the object and its support must move together, or the support no longer
     # covers the object and anything weighted by it sums to zero
     rho, sup = centre(rho * sup, sup)

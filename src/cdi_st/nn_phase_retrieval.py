@@ -31,9 +31,8 @@ def _ifft3(x):
 
 
 def _r_factor(measured_amp, current_amp):
-    num = np.sum(np.abs(measured_amp - current_amp))
-    den = np.sum(np.abs(measured_amp))
-    return num / max(den, 1e-12)
+    from .recon import rfac
+    return rfac(current_amp, measured_amp)
 
 
 def _modulus_projection(obj, measured_amplitude):
@@ -256,6 +255,10 @@ def run_phase_retrieval(
     # Final R-factor on the cleaned best
     F_final = _fft3(final_obj)
     final_r = _r_factor(measured_amplitude, np.abs(F_final))
+    best_c = best_obj * (best_support > 0.5)
+    r_best = _r_factor(measured_amplitude, np.abs(_fft3(best_c)))
+    if final_r > r_best:
+        final_obj, final_r = best_c, r_best
     errors.append(final_r)
 
     if progress_cb:
