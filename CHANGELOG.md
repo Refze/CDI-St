@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.5] - 2026-12-14
+
+### Fixed
+
+- CXI export checks the object, support and voxel size before writing.
+- Orthogonalised objects are stored in CXI lab axes (z downstream, y up), with voxel positions in metres and image_size in CXI order.
+- The file holds the beam energy, geometry, reflection, reconstruction settings and R-factors.
+- Readable by cdiutils (support), silx (default plot), PyNX and bcdi; passes the CXI validator.
+
 ## [0.4.4] - 2026-12-09
 
 ### Fixed

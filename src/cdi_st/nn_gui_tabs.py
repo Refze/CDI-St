@@ -752,6 +752,15 @@ def _read_geometry(path):
         if d is None: return out
         if 'A_nm' in d: out['A_nm'] = np.asarray(d['A_nm'], float)
         if 'oversampling' in d: out['OS'] = float(np.asarray(d['oversampling']).ravel()[0])
+        meta = {}
+        for k, n in (('energy_keV', 'energy_keV'), ('detector_distance_m', 'detector_distance_m'),
+                     ('pixel_size_um', 'pixel_size_um'), ('material', 'material'), ('geometry', 'beamline'),
+                     ('source', 'source'), ('hkl', 'hkl'), ('oversampling', 'oversampling'),
+                     ('q_bragg_inv_A', 'q_bragg_inv_A')):
+            if k in d:
+                v = np.asarray(d[k])
+                meta[n] = v.ravel().astype(float) if v.dtype.kind in 'fiu' and v.size > 1 else v.item()
+        out['meta'] = {k: (v.decode() if isinstance(v, bytes) else v) for k, v in meta.items()}
         for k in ('q_bragg_inv_A', 'G_vector'):
             if k in d:
                 out['G'] = np.asarray(d[k], float).ravel()[:3]; break
@@ -931,6 +940,12 @@ class ReconstructionWorker(QThread):
                 'diffraction': diffraction,
                 'voxel_size_nm': voxel_nm,  # may be None for experimental data
                 'r_factor': fq['R'], 'r_noise': fq['R0'], 'r_sphere': fq['R_sphere'], 'fit': fq['verdict'],
+                'meta': geom.get('meta', {}),
+                'params': {'mode': mode, 'input_file': os.path.basename(p['input_path']),
+                           'model_file': os.path.basename(p['model_path']) if p.get('model_path') and mode != 'classical' else None,
+                           'n_hio': p.get('n_hio'), 'n_raar': p.get('n_raar'), 'n_er': p.get('n_er'),
+                           'shrink_wrap_threshold': p.get('sw_threshold')},
+                'frame': 'simulation_sample' if str(geom.get('meta', {}).get('source', '')).startswith('CDI-St simulation') else 'unknown',
             }
             if truth is not None:
                 out['phase_true'] = truth['phase_true']
@@ -946,7 +961,8 @@ class ReconstructionWorker(QThread):
                 o = o * so
                 out.update(object_3d=o, amplitude=np.abs(o).astype(np.float32),
                            phase=(np.angle(o) * so).astype(np.float32), support=so.astype(np.float32),
-                           voxel_size_nm=np.full(3, h, np.float32), A_nm=A, orthogonalised=True)
+                           voxel_size_nm=np.full(3, h, np.float32), A_nm=A, orthogonalised=True,
+                           frame='xrayutilities_lab')
                 self.log.emit(f"Sheared detector-frame object resampled onto an orthogonal "
                               f"{o.shape[0]}\u00b3 grid, {h:.2f} nm voxels")
 
@@ -4575,10 +4591,16 @@ class T6(QWidget):
             import cdi_st.cxi as _cx
             r = self._result
             sp = _spacing(r)
+            prm = dict(r.get('params') or {}, method=r.get('method'), orthogonalised=bool(r.get('orthogonalised')))
+            res = {'r_factor': r.get('r_factor'), 'r_noise': r.get('r_noise'), 'r_sphere': r.get('r_sphere'),
+                   'fit': r.get('fit'), 'iterations': None if r.get('error_metric') is None else len(r['error_metric']),
+                   'elapsed_s': r.get('elapsed')}
             _cx.write_cxi(path, r['object_3d'], r['support'], voxel_size_nm=sp,
                           basis_nm=None if r.get('orthogonalised') else r.get('A_nm'),
-                          G=r.get('G_vector'), program=f"CDI-ST {_version()}")
-            QMessageBox.information(self, "Export complete", f"Saved {path}")
+                          G=r.get('G_vector'), program=f"CDI-ST {_version()}",
+                          frame=r.get('frame', 'unknown'), meta=r.get('meta'), process=prm, results=res)
+            QMessageBox.information(self, "Export complete",
+                                    f"Saved {path}\n\nArray axes: {_cx.FRAMES[r.get('frame', 'unknown')]}.")
         except Exception as e:
             QMessageBox.critical(self, "Export failed", f"Could not write CXI file:\n\n{e}")
 

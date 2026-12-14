@@ -275,11 +275,15 @@ def load_recon(path):
 
 
 def save_recon(path, rho, support=None, errs=None, **meta):
+    if path.endswith('.cxi'):
+        from cdi_st.cxi import write_cxi
+        return write_cxi(path, rho, support, voxel_size_nm=meta.get('voxel_size_nm'), G=meta.get('G'),
+                         results=None if errs is None else {'final_error': float(np.asarray(errs)[-1])})
     d = {'obj': np.asarray(rho)}
     if support is not None: d['support'] = np.asarray(support)
     if errs is not None: d['errors'] = np.asarray(errs)
     for k, v in meta.items(): d[k] = np.asarray(v)
-    if path.endswith(('.h5', '.cxi')):
+    if path.endswith('.h5'):
         import h5py
         with h5py.File(path, 'w') as f:
             for k, v in d.items(): f.create_dataset(k, data=v, compression='gzip')
